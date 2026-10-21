@@ -10,12 +10,28 @@
 //   load_ptr_tko    -> tt.load (token dropped)
 //   store_ptr_tko   -> tt.store (token dropped)
 //   addf/mulf/divf  -> arith.addf/mulf/divf (rounding/ftz modifiers ignored)
-//   negf            -> arith.negf
+//   negf            -> arith.subf 0, x (stock-Triton form)
 //   exp             -> math.exp
-//   addi/muli       -> arith.addi/muli
+//   addi/muli/subi  -> arith.addi/muli/subi
+//   divi            -> arith.divsi/divui; rounding<positive_inf> (ceil div)
+//                      becomes the stock-Triton cdiv idiom (x + y - 1) / y;
+//                      other roundings are truncated division
+//   remi            -> arith.remsi/remui (signedness preserved)
+//   mini            -> arith.minsi/minui
+//   cmpi            -> arith.cmpi (predicate + signedness mapped)
+//   andi/xori       -> arith.andi/xori
+//   select          -> arith.select
 //   exti            -> arith.extsi/extui
 //   ftof            -> arith.extf/truncf
 //   get_tile_block_id -> 3x tt.get_program_id
+//   for/continue    -> scf.for/scf.yield
+//   mmaf            -> tt.dot
+//   make_tensor_view / make_partition_view are kept legal during conversion
+//   (they carry the descriptor metadata); load_view_tko/store_view_tko
+//   consume the chain to emit tt.make_tensor_desc + tt.descriptor_load/store,
+//   and the dead view ops are erased afterwards.
+//   get_index_space_shape -> cdiv(shape, tile) per dimension (the index
+//   space of a partition view is shape/tile rounded up)
 //   assume          -> erased (POC: assumptions are not reconstructed)
 //   entry           -> tt.func
 //
@@ -30,6 +46,7 @@
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/PatternMatch.h"
@@ -73,6 +90,12 @@ public:
     addConversion([](Type type) -> std::optional<Type> {
       if (isa<RankedTensorType, triton::PointerType, cuda_tile::TokenType,
               IntegerType, FloatType>(type))
+        return type;
+      // View types stay in CUDA Tile form: the view-defining ops are kept
+      // legal during conversion (they carry the descriptor metadata) and are
+      // erased once dead.
+      if (isa<cuda_tile::TensorViewType, cuda_tile::PartitionViewType,
+              cuda_tile::StridedViewType>(type))
         return type;
       return std::nullopt;
     });
@@ -126,6 +149,44 @@ struct DropStoreTokenInput
         rewriter, op.getLoc(), op.getResultToken().getType(),
         op.getMemoryOrderingSemanticsAttr(), op.getMemoryScopeAttr(),
         op.getDestination(), op.getValue(), op.getMask(), /*token=*/nullptr,
+        op.getOptimizationHintsAttr());
+    rewriter.replaceOp(op, newOp);
+    return success();
+  }
+};
+
+struct DropLoadViewTokenInput
+    : public OpRewritePattern<cuda_tile::LoadViewTkoOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::LoadViewTkoOp op,
+                  PatternRewriter &rewriter) const override {
+    if (!op.getToken())
+      return failure();
+    auto newOp = cuda_tile::LoadViewTkoOp::create(
+        rewriter, op.getLoc(), op.getTile().getType(),
+        op.getResultToken().getType(), op.getMemoryOrderingSemanticsAttr(),
+        op.getMemoryScopeAttr(), op.getView(), op.getIndex(),
+        /*token=*/nullptr, op.getOptimizationHintsAttr());
+    rewriter.replaceOp(op, newOp);
+    return success();
+  }
+};
+
+struct DropStoreViewTokenInput
+    : public OpRewritePattern<cuda_tile::StoreViewTkoOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::StoreViewTkoOp op,
+                  PatternRewriter &rewriter) const override {
+    if (!op.getToken())
+      return failure();
+    auto newOp = cuda_tile::StoreViewTkoOp::create(
+        rewriter, op.getLoc(), op.getResultToken().getType(),
+        op.getMemoryOrderingSemanticsAttr(), op.getMemoryScopeAttr(),
+        op.getTile(), op.getView(), op.getIndex(), /*token=*/nullptr,
         op.getOptimizationHintsAttr());
     rewriter.replaceOp(op, newOp);
     return success();
@@ -450,6 +511,573 @@ struct ConvertGetTileBlockId
   }
 };
 
+//===--- Scalar integer/float ops ---===//
+
+struct ConvertSubI : public OpConversionPattern<cuda_tile::SubIOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::SubIOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Type newResultType = getTypeConverter()->convertType(op.getResult().getType());
+    rewriter.replaceOpWithNewOp<arith::SubIOp>(op, newResultType,
+                                               adaptor.getLhs(),
+                                               adaptor.getRhs());
+    return success();
+  }
+};
+
+// Divi with rounding<positive_inf> is a ceiling division; emit the same
+// idiom stock Triton uses for `tl.cdiv` (x + y - 1) / y. Other roundings
+// become plain (truncated) integer division.
+struct ConvertDivI : public OpConversionPattern<cuda_tile::DivIOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::DivIOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Type newResultType = getTypeConverter()->convertType(op.getResult().getType());
+    bool isSigned = op.getSignedness() == cuda_tile::Signedness::Signed;
+    auto rounding = op->getAttrOfType<cuda_tile::RoundingModeAttr>(
+        cuda_tile::DivIOp::getRoundingAttrName(op->getName()));
+    if (!isSigned && rounding &&
+        rounding.getValue() != cuda_tile::RoundingMode::ZERO)
+      return op.emitOpError("POC: unsigned divi with non-zero rounding is "
+                            "not supported");
+    if (isSigned && rounding &&
+        rounding.getValue() == cuda_tile::RoundingMode::POSITIVE_INF) {
+      // cdiv idiom: (x + (y - 1)) / y.
+      auto one = arith::ConstantOp::create(
+          rewriter, op.getLoc(), newResultType, rewriter.getIntegerAttr(
+              cast<IntegerType>(newResultType), 1));
+      auto ym1 = arith::SubIOp::create(rewriter, op.getLoc(),
+                                       adaptor.getRhs(), one.getResult());
+      auto xs = arith::AddIOp::create(rewriter, op.getLoc(),
+                                      adaptor.getLhs(), ym1.getResult());
+      rewriter.replaceOpWithNewOp<arith::DivSIOp>(op, newResultType,
+                                                  xs.getResult(),
+                                                  adaptor.getRhs());
+      return success();
+    }
+    if (isSigned)
+      rewriter.replaceOpWithNewOp<arith::DivSIOp>(op, newResultType,
+                                                  adaptor.getLhs(),
+                                                  adaptor.getRhs());
+    else
+      rewriter.replaceOpWithNewOp<arith::DivUIOp>(op, newResultType,
+                                                  adaptor.getLhs(),
+                                                  adaptor.getRhs());
+    return success();
+  }
+};
+
+struct ConvertRemI : public OpConversionPattern<cuda_tile::RemIOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::RemIOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Type newResultType = getTypeConverter()->convertType(op.getResult().getType());
+    if (op.getSignedness() == cuda_tile::Signedness::Signed)
+      rewriter.replaceOpWithNewOp<arith::RemSIOp>(op, newResultType,
+                                                  adaptor.getLhs(),
+                                                  adaptor.getRhs());
+    else
+      rewriter.replaceOpWithNewOp<arith::RemUIOp>(op, newResultType,
+                                                  adaptor.getLhs(),
+                                                  adaptor.getRhs());
+    return success();
+  }
+};
+
+struct ConvertMinI : public OpConversionPattern<cuda_tile::MinIOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::MinIOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Type newResultType = getTypeConverter()->convertType(op.getResult().getType());
+    if (op.getSignedness() == cuda_tile::Signedness::Signed)
+      rewriter.replaceOpWithNewOp<arith::MinSIOp>(op, newResultType,
+                                                  adaptor.getLhs(),
+                                                  adaptor.getRhs());
+    else
+      rewriter.replaceOpWithNewOp<arith::MinUIOp>(op, newResultType,
+                                                  adaptor.getLhs(),
+                                                  adaptor.getRhs());
+    return success();
+  }
+};
+
+struct ConvertCmpI : public OpConversionPattern<cuda_tile::CmpIOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  static arith::CmpIPredicate mapPredicate(cuda_tile::ComparisonPredicate pred,
+                                           bool isSigned) {
+    switch (pred) {
+    case cuda_tile::ComparisonPredicate::EQUAL:
+      return arith::CmpIPredicate::eq;
+    case cuda_tile::ComparisonPredicate::NOT_EQUAL:
+      return arith::CmpIPredicate::ne;
+    case cuda_tile::ComparisonPredicate::LESS_THAN:
+      return isSigned ? arith::CmpIPredicate::slt : arith::CmpIPredicate::ult;
+    case cuda_tile::ComparisonPredicate::LESS_THAN_OR_EQUAL:
+      return isSigned ? arith::CmpIPredicate::sle : arith::CmpIPredicate::ule;
+    case cuda_tile::ComparisonPredicate::GREATER_THAN:
+      return isSigned ? arith::CmpIPredicate::sgt : arith::CmpIPredicate::ugt;
+    case cuda_tile::ComparisonPredicate::GREATER_THAN_OR_EQUAL:
+      return isSigned ? arith::CmpIPredicate::sge : arith::CmpIPredicate::uge;
+    }
+    llvm_unreachable("unknown comparison predicate");
+  }
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::CmpIOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Type newResultType = getTypeConverter()->convertType(op.getResult().getType());
+    bool isSigned = op.getSignedness() == cuda_tile::Signedness::Signed;
+    rewriter.replaceOpWithNewOp<arith::CmpIOp>(
+        op, mapPredicate(op.getComparisonPredicate(), isSigned), adaptor.getLhs(),
+        adaptor.getRhs());
+    return success();
+  }
+};
+
+struct ConvertAndI : public OpConversionPattern<cuda_tile::AndIOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::AndIOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Type newResultType = getTypeConverter()->convertType(op.getResult().getType());
+    rewriter.replaceOpWithNewOp<arith::AndIOp>(op, newResultType,
+                                               adaptor.getLhs(),
+                                               adaptor.getRhs());
+    return success();
+  }
+};
+
+struct ConvertXOrI : public OpConversionPattern<cuda_tile::XOrIOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::XOrIOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Type newResultType = getTypeConverter()->convertType(op.getResult().getType());
+    rewriter.replaceOpWithNewOp<arith::XOrIOp>(op, newResultType,
+                                               adaptor.getLhs(),
+                                               adaptor.getRhs());
+    return success();
+  }
+};
+
+struct ConvertSelect : public OpConversionPattern<cuda_tile::SelectOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::SelectOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Type newResultType = getTypeConverter()->convertType(op.getResult().getType());
+    rewriter.replaceOpWithNewOp<arith::SelectOp>(op, adaptor.getCond(),
+                                                 adaptor.getValIfTrue(),
+                                                 adaptor.getValIfFalse());
+    return success();
+  }
+};
+
+//===--- Control flow ---===//
+
+struct ConvertContinue : public OpConversionPattern<cuda_tile::ContinueOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::ContinueOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    rewriter.replaceOpWithNewOp<scf::YieldOp>(op, adaptor.getOperands());
+    return success();
+  }
+};
+
+struct ConvertYield : public OpConversionPattern<cuda_tile::YieldOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::YieldOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    rewriter.replaceOpWithNewOp<scf::YieldOp>(op, adaptor.getOperands());
+    return success();
+  }
+};
+
+struct ConvertForOp : public OpConversionPattern<cuda_tile::ForOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::ForOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto lb = adaptor.getLowerBound();
+    auto ub = adaptor.getUpperBound();
+    if (!isa<IntegerType>(lb.getType()) || !isa<IntegerType>(ub.getType()))
+      return op.emitOpError("POC: for bounds must be scalar integers");
+
+    // Create the loop with an empty body, then splice in the original body
+    // (with a signature conversion so block args get Triton types).
+    auto newFor = rewriter.create<scf::ForOp>(
+        loc, lb, ub, adaptor.getStep(), adaptor.getInitValues(),
+        [](OpBuilder &, Location, Value, ValueRange) {});
+
+    TypeConverter::SignatureConversion sigConversion(
+        op.getRegion().front().getNumArguments());
+    if (failed(getTypeConverter()->convertSignatureArgs(
+            op.getRegion().front().getArgumentTypes(), sigConversion)))
+      return op.emitOpError("failed to convert loop signature");
+    rewriter.applySignatureConversion(&op.getRegion().front(), sigConversion);
+    rewriter.inlineRegionBefore(op.getRegion(), newFor.getRegion(),
+                                newFor.getRegion().begin());
+    // Drop the auto-created empty body block (it only holds the default
+    // terminator).
+    rewriter.eraseBlock(&newFor.getRegion().back());
+    rewriter.replaceOp(op, newFor.getResults());
+    return success();
+  }
+};
+
+//===--- Dot ---===//
+
+struct ConvertMmaF : public OpConversionPattern<cuda_tile::MmaFOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::MmaFOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Type newResultType = getTypeConverter()->convertType(op.getResult().getType());
+    auto inputPrecision = triton::InputPrecisionAttr::get(
+        rewriter.getContext(), triton::InputPrecision::IEEE);
+    rewriter.replaceOpWithNewOp<triton::DotOp>(op, newResultType,
+                                               adaptor.getLhs(),
+                                               adaptor.getRhs(),
+                                               adaptor.getAcc(), inputPrecision);
+    return success();
+  }
+};
+
+//===--- Descriptor views ---===//
+
+// The view-defining ops are rewritten into `unrealized_conversion_cast`
+// markers that preserve the chain: the driver's dominance-ordered walk
+// converts a view's operands before its consumers, so by the time a
+// load/store/index-space query is converted, the marker casts hold
+// already-converted (Triton-typed) operands. The dead markers are erased
+// after the conversion.
+
+struct ConvertMakeTensorView
+    : public OpConversionPattern<cuda_tile::MakeTensorViewOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::MakeTensorViewOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    SmallVector<Value> operands;
+    operands.push_back(adaptor.getBase());
+    operands.append(adaptor.getDynamicShape().begin(),
+                    adaptor.getDynamicShape().end());
+    operands.append(adaptor.getDynamicStrides().begin(),
+                    adaptor.getDynamicStrides().end());
+    rewriter.replaceOpWithNewOp<UnrealizedConversionCastOp>(
+        op, op.getResult().getType(), operands);
+    return success();
+  }
+};
+
+struct ConvertMakePartitionView
+    : public OpConversionPattern<cuda_tile::MakePartitionViewOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::MakePartitionViewOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    rewriter.replaceOpWithNewOp<UnrealizedConversionCastOp>(
+        op, op.getResult().getType(), adaptor.getTensorView());
+    return success();
+  }
+};
+
+// Resolves a partition-view value (produced by make_partition_view or its
+// marker cast) into the marker cast of its make_tensor_view, whose operands
+// are [base ptr, shape..., strides...] (all already converted).
+static FailureOr<UnrealizedConversionCastOp>
+resolveTensorViewCast(Value partitionView, Operation *scope) {
+  auto castOp = partitionView.getDefiningOp<UnrealizedConversionCastOp>();
+  if (!castOp || castOp.getNumOperands() != 1)
+    return scope->emitError("POC: partition view was not produced by "
+                            "make_partition_view");
+  auto tviewCast =
+      castOp.getOperand(0).getDefiningOp<UnrealizedConversionCastOp>();
+  if (!tviewCast)
+    return scope->emitError("POC: partition view must be defined from a "
+                            "make_tensor_view");
+  return tviewCast;
+}
+
+// Creates a `tt.make_tensor_desc` for the tensor view marker cast `tviewCast`
+// (block shape = tile shape of the partition view being loaded/stored) at the
+// marker's position.
+static FailureOr<Value>
+buildDescriptor(ConversionPatternRewriter &rewriter,
+                UnrealizedConversionCastOp tviewCast,
+                ArrayRef<int64_t> blockShape) {
+  Location loc = tviewCast.getLoc();
+  // Everything the descriptor needs is created at the tensor-view marker's
+  // position so the descriptor is not re-created inside loops (the marker is
+  // outside any loop by construction and its operands dominate it).
+  OpBuilder::InsertionGuard guard(rewriter);
+  rewriter.setInsertionPoint(tviewCast);
+
+  auto tensorViewTy =
+      cast<cuda_tile::TensorViewType>(tviewCast.getResult(0).getType());
+  Type elemType = tensorViewTy.getElementType();
+
+  Value ptr = tviewCast.getOperand(0);
+  if (!isa<triton::PointerType>(ptr.getType()))
+    return tviewCast.emitError("POC: descriptor base pointer was not "
+                               "converted to a Triton pointer");
+
+  // The marker cast carries [ptr, dynamic shape..., dynamic strides...];
+  // static entries of the tensor view type become constants here.
+  unsigned rank = blockShape.size();
+  unsigned numDynShape = 0, numDynStride = 0;
+  for (int64_t d : tensorViewTy.getShape())
+    if (d == cuda_tile::TensorViewType::kDynamic)
+      numDynShape++;
+  for (int64_t s : tensorViewTy.getStrides())
+    if (s == cuda_tile::TensorViewType::kDynamic)
+      numDynStride++;
+  if (tviewCast.getNumOperands() != 1 + numDynShape + numDynStride)
+    return tviewCast.emitError("POC: unexpected tensor view operand count");
+
+  // Shapes stay i32, strides widen to i64 (tt.make_tensor_desc contract).
+  auto widen = [&](Value v) -> FailureOr<Value> {
+    auto intTy = dyn_cast<IntegerType>(v.getType());
+    if (!intTy)
+      return tviewCast.emitError("POC: descriptor shape/stride value is not "
+                                 "an integer");
+    if (intTy.getWidth() < 64)
+      return arith::ExtSIOp::create(rewriter, loc, rewriter.getIntegerType(64),
+                                    v)
+          .getResult();
+    return v;
+  };
+
+  unsigned nextOperand = 1;
+  SmallVector<Value> shape;
+  for (unsigned i = 0; i < rank; ++i) {
+    int64_t dim = tensorViewTy.getShape()[i];
+    if (dim != cuda_tile::TensorViewType::kDynamic) {
+      shape.push_back(arith::ConstantOp::create(
+          rewriter, loc, rewriter.getIntegerType(32),
+          rewriter.getIntegerAttr(rewriter.getIntegerType(32), dim)));
+      continue;
+    }
+    Value v = tviewCast.getOperand(nextOperand++);
+    if (!isa<IntegerType>(v.getType()) ||
+        cast<IntegerType>(v.getType()).getWidth() > 32)
+      return tviewCast.emitError("POC: descriptor shape must be i32");
+    shape.push_back(v);
+  }
+  SmallVector<Value> strides;
+  for (unsigned i = 0; i < rank; ++i) {
+    int64_t stride = tensorViewTy.getStrides()[i];
+    if (stride != cuda_tile::TensorViewType::kDynamic) {
+      strides.push_back(arith::ConstantOp::create(
+          rewriter, loc, rewriter.getIntegerType(64),
+          rewriter.getIntegerAttr(rewriter.getIntegerType(64), stride)));
+      continue;
+    }
+    auto r = widen(tviewCast.getOperand(nextOperand++));
+    if (failed(r))
+      return failure();
+    strides.push_back(*r);
+  }
+
+  auto descType = triton::TensorDescType::get(
+      llvm::SmallVector<int64_t>(blockShape), elemType, Attribute());
+  auto desc = triton::MakeTensorDescOp::create(
+      rewriter, loc, ptr, shape, strides,
+      llvm::SmallVector<int32_t>(blockShape.begin(), blockShape.end()),
+      /*isSignedInteger=*/false, triton::PaddingOption::PAD_ZERO);
+  return desc.getResult();
+}
+
+// View coordinates are tile indices; Triton descriptor offsets are element
+// offsets (the forward pass divides by the tile size).
+static FailureOr<SmallVector<Value>>
+descriptorOffsets(ConversionPatternRewriter &rewriter, Operation *op,
+                  ValueRange indices, ArrayRef<int64_t> blockShape) {
+  if (indices.size() != blockShape.size())
+    return op->emitOpError("POC: index count does not match rank");
+  SmallVector<Value> offsets;
+  for (auto [i, coord] : llvm::enumerate(indices)) {
+    auto coordTy = dyn_cast<IntegerType>(coord.getType());
+    if (!coordTy)
+      return op->emitOpError("POC: indices must be scalar integers");
+    if (blockShape[i] == 1) {
+      offsets.push_back(coord);
+      continue;
+    }
+    auto tileConst = arith::ConstantOp::create(
+        rewriter, op->getLoc(), coord.getType(),
+        rewriter.getIntegerAttr(coordTy, blockShape[i]));
+    offsets.push_back(
+        arith::MulIOp::create(rewriter, op->getLoc(), coord, tileConst));
+  }
+  return offsets;
+}
+
+struct ConvertLoadViewTko
+    : public OpConversionPattern<cuda_tile::LoadViewTkoOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::LoadViewTkoOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (!op.getResultToken().use_empty())
+      return op.emitOpError("POC: used token results are not supported");
+    auto pviewTy =
+        dyn_cast<cuda_tile::PartitionViewType>(op.getView().getType());
+    if (!pviewTy)
+      return op.emitOpError("POC: load_view_tko is only supported on "
+                            "partition views");
+    if (pviewTy.getPaddingValue() &&
+        pviewTy.getPaddingValue().getValue() != cuda_tile::PaddingValue::zero)
+      return op.emitOpError("POC: only zero-padding views are supported "
+                            "(Triton descriptors pad with zero)");
+    auto tviewCast = resolveTensorViewCast(adaptor.getView(), op);
+    if (failed(tviewCast))
+      return failure();
+
+    SmallVector<int64_t> blockShape(pviewTy.getTileShape().asArrayRef().begin(),
+                                    pviewTy.getTileShape().asArrayRef().end());
+    auto desc = buildDescriptor(rewriter, *tviewCast, blockShape);
+    if (failed(desc))
+      return failure();
+
+    auto offsets =
+        descriptorOffsets(rewriter, op, adaptor.getIndex(), blockShape);
+    if (failed(offsets))
+      return failure();
+
+    Type newResultType = getTypeConverter()->convertType(op.getTile().getType());
+    auto load = triton::DescriptorLoadOp::create(rewriter, op.getLoc(),
+                                                 newResultType, *desc,
+                                                 *offsets, Attribute());
+    rewriter.replaceOpWithMultiple(op, {{load.getResult()}, {}});
+    return success();
+  }
+};
+
+struct ConvertStoreViewTko
+    : public OpConversionPattern<cuda_tile::StoreViewTkoOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::StoreViewTkoOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (!op.getResultToken().use_empty())
+      return op.emitOpError("POC: used token results are not supported");
+    auto pviewTy =
+        dyn_cast<cuda_tile::PartitionViewType>(op.getView().getType());
+    if (!pviewTy)
+      return op.emitOpError("POC: store_view_tko is only supported on "
+                            "partition views");
+    auto tviewCast = resolveTensorViewCast(adaptor.getView(), op);
+    if (failed(tviewCast))
+      return failure();
+
+    SmallVector<int64_t> blockShape(pviewTy.getTileShape().asArrayRef().begin(),
+                                    pviewTy.getTileShape().asArrayRef().end());
+    auto desc = buildDescriptor(rewriter, *tviewCast, blockShape);
+    if (failed(desc))
+      return failure();
+
+    auto offsets =
+        descriptorOffsets(rewriter, op, adaptor.getIndex(), blockShape);
+    if (failed(offsets))
+      return failure();
+
+    triton::DescriptorStoreOp::create(rewriter, op.getLoc(), *desc,
+                                      adaptor.getTile(), *offsets);
+    rewriter.replaceOpWithMultiple(op, {{}});
+    return success();
+  }
+};
+
+// get_index_space_shape of a partition view returns, per dimension, the
+// number of tiles: ceil(shape[dim] / tile[dim]) — the same value stock
+// Triton computes with the `tl.cdiv` idiom.
+struct ConvertGetIndexSpaceShape
+    : public OpConversionPattern<cuda_tile::GetIndexSpaceShapeOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::GetIndexSpaceShapeOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto pviewTy =
+        dyn_cast<cuda_tile::PartitionViewType>(op.getSrc().getType());
+    if (!pviewTy)
+      return op.emitOpError("POC: get_index_space_shape is only supported "
+                            "on partition views");
+    auto tviewCast = resolveTensorViewCast(adaptor.getSrc(), op);
+    if (failed(tviewCast))
+      return failure();
+    auto tileShape = pviewTy.getTileShape();
+    SmallVector<int64_t> tiles(tileShape.asArrayRef().begin(),
+                               tileShape.asArrayRef().end());
+    auto tensorViewTy = cast<cuda_tile::TensorViewType>(
+        (*tviewCast)->getResult(0).getType());
+
+    SmallVector<Value> results;
+    unsigned nextOperand = 1;
+    for (auto [dim, tileSize] : llvm::enumerate(tiles)) {
+      int64_t dimSize = tensorViewTy.getShape()[dim];
+      Value shapeVal;
+      if (dimSize != cuda_tile::TensorViewType::kDynamic) {
+        shapeVal = arith::ConstantOp::create(
+            rewriter, op.getLoc(), rewriter.getIntegerType(32),
+            rewriter.getIntegerAttr(rewriter.getIntegerType(32), dimSize));
+      } else {
+        shapeVal = (*tviewCast)->getOperand(nextOperand++);
+        if (!isa<IntegerType>(shapeVal.getType()))
+          return op.emitOpError("POC: failed to convert the view shape value");
+      }
+      if (tileSize == 1) {
+        results.push_back(shapeVal);
+        continue;
+      }
+      // cdiv idiom: (shape + (tile - 1)) / tile.
+      auto tileConst = arith::ConstantOp::create(
+          rewriter, op.getLoc(), shapeVal.getType(),
+          rewriter.getIntegerAttr(cast<IntegerType>(shapeVal.getType()),
+                                  tileSize));
+      auto one = arith::ConstantOp::create(
+          rewriter, op.getLoc(), shapeVal.getType(),
+          rewriter.getIntegerAttr(cast<IntegerType>(shapeVal.getType()), 1));
+      auto tileM1 = arith::SubIOp::create(rewriter, op.getLoc(),
+                                          tileConst.getResult(), one.getResult());
+      auto sum = arith::AddIOp::create(rewriter, op.getLoc(), shapeVal,
+                                       tileM1.getResult());
+      results.push_back(arith::DivSIOp::create(rewriter, op.getLoc(),
+                                               sum.getResult(),
+                                               tileConst.getResult()));
+    }
+    SmallVector<SmallVector<Value>> repls = llvm::map_to_vector(
+        results, [](Value v) { return SmallVector<Value>{v}; });
+    rewriter.replaceOpWithMultiple(op, repls);
+    return success();
+  }
+};
+
+
 // POC: `assume` carries information (divisibility, bounds) that has no home
 // in the reverse translation yet, so it is dropped.
 struct ConvertAssume : public OpConversionPattern<cuda_tile::AssumeOp> {
@@ -474,8 +1102,9 @@ namespace {
 LogicalResult dropTokenInputs(Operation *scope) {
   MLIRContext *context = scope->getContext();
   RewritePatternSet tokenPatterns(context);
-  tokenPatterns.add<DropLoadTokenInput, DropStoreTokenInput, EraseMakeToken>(
-      context);
+  tokenPatterns
+      .add<DropLoadTokenInput, DropStoreTokenInput, DropLoadViewTokenInput,
+           DropStoreViewTokenInput, EraseMakeToken>(context);
   return applyPatternsGreedily(scope, std::move(tokenPatterns));
 }
 
@@ -535,8 +1164,11 @@ struct ConvertCudaTileToTriton
     // 4. Convert the cloned bodies from cuda_tile ops to Triton ops.
     ConversionTarget target(*context);
     target.addLegalDialect<triton::TritonDialect, arith::ArithDialect,
-                           math::MathDialect>();
+                           math::MathDialect, scf::SCFDialect>();
     target.addIllegalDialect<cuda_tile::CudaTileDialect>();
+    // The view-defining ops become unrealized_conversion_cast markers that
+    // carry the descriptor metadata until their consumers are converted.
+    target.addLegalOp<UnrealizedConversionCastOp>();
 
     RewritePatternSet patterns(context);
     patterns.add<
@@ -556,9 +1188,26 @@ struct ConvertCudaTileToTriton
         ConvertExp,
         ConvertAddI,
         ConvertMulI,
+        ConvertSubI,
+        ConvertDivI,
+        ConvertRemI,
+        ConvertMinI,
+        ConvertCmpI,
+        ConvertAndI,
+        ConvertXOrI,
+        ConvertSelect,
         ConvertExtI,
         ConvertFToF,
-        ConvertGetTileBlockId
+        ConvertGetTileBlockId,
+        ConvertForOp,
+        ConvertContinue,
+        ConvertYield,
+        ConvertMmaF,
+        ConvertMakeTensorView,
+        ConvertMakePartitionView,
+        ConvertLoadViewTko,
+        ConvertStoreViewTko,
+        ConvertGetIndexSpaceShape
         /* clang-format on */
         >(typeConverter, context);
     FrozenRewritePatternSet frozen(std::move(patterns));
@@ -566,6 +1215,21 @@ struct ConvertCudaTileToTriton
     for (triton::FuncOp func : funcs) {
       if (failed(applyFullConversion(func, target, frozen)))
         return signalPassFailure();
+      // 5. Erase the now-dead marker casts (leftover ones would be invalid
+      //    IR carrying cuda_tile view types).
+      bool changed = true;
+      while (changed) {
+        changed = false;
+        SmallVector<Operation *> dead;
+        func->walk([&](UnrealizedConversionCastOp cast) {
+          if (cast->getResult(0).use_empty())
+            dead.push_back(cast);
+        });
+        for (Operation *op : dead) {
+          op->erase();
+          changed = true;
+        }
+      }
     }
   }
 
