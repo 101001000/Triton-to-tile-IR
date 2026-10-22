@@ -29,8 +29,16 @@ def ConvertCudaTileToTriton : Pass<"convert-cuda-tile-to-triton", "mlir::ModuleO
            "Choose per access: plain masked loads/stores for view accesses "
            "outside loops (avoids the per-copy TMA wait serialization) and "
            "TMA descriptors for accesses nested in loops (pipelining "
-           "friendly). Ignored when plain-loads is set. Pass "
-           "auto-plain-loads=false for TMA everywhere.">
+           "friendly). Accesses whose tile exceeds max-tma-tile-bytes use "
+           "plain loads even inside loops: stock Triton stages every "
+           "descriptor access in shared memory, so huge tiles overflow the "
+           "hardware limit. Ignored when plain-loads is set. Pass "
+           "auto-plain-loads=false for TMA everywhere.">,
+    Option<"maxTmaTileBytes", "max-tma-tile-bytes", "int",
+           /*default=*/"32768",
+           "Tile size budget (bytes) for lowering a view access to a TMA "
+           "descriptor. Accesses with larger tiles fall back to plain "
+           "loads/stores, which need no shared memory staging.">
     ];
 }
 

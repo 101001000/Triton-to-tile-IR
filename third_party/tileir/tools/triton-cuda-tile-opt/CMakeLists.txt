@@ -11,6 +11,8 @@ target_link_libraries(triton-cuda-tile-opt PRIVATE
   TritonToTileIR
   TritonCudaTileToTriton
   TritonNvidiaGPUTransforms
+  ${CUDA_TILE_INSTALL_DIR}/lib/libCudaTileBytecodeReader.a
+  ${CUDA_TILE_INSTALL_DIR}/lib/libCudaTileBytecodeCommon.a
   # tests
   TritonTestAnalysis
   # MLIR core

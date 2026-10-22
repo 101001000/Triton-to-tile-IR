@@ -288,13 +288,13 @@ struct ConvertReshape : public OpConversionPattern<cuda_tile::ReshapeOp> {
     auto resultType = op.getResult().getType();
     Type newResultType = getTypeConverter()->convertType(resultType);
     if (srcType.getShape().empty()) {
-      if (resultType.getShape().size() != 1)
-        return op.emitOpError("POC: only scalar -> 1-d reshape is supported "
-                              "for scalars");
+      // Scalar source: this is the materialization of a scalar value into a
+      // tensor (the splat step of `convert-triton-to-cuda-tile`).
       rewriter.replaceOpWithNewOp<triton::SplatOp>(op, newResultType,
                                                    adaptor.getSource());
       return success();
     }
+    // General tensor->tensor reshape.
     rewriter.replaceOpWithNewOp<triton::ReshapeOp>(op, newResultType,
                                                    adaptor.getSource());
     return success();
@@ -476,6 +476,84 @@ struct ConvertFma : public OpConversionPattern<cuda_tile::FmaOp> {
                                              adaptor.getLhs(),
                                              adaptor.getRhs(),
                                              adaptor.getAcc());
+    return success();
+  }
+};
+
+struct ConvertIToF : public OpConversionPattern<cuda_tile::IToFOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::IToFOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Type newResultType = getTypeConverter()->convertType(op.getResult().getType());
+    if (op.getSignedness() == cuda_tile::Signedness::Signed)
+      rewriter.replaceOpWithNewOp<arith::SIToFPOp>(op, newResultType,
+                                                   adaptor.getFrom());
+    else
+      rewriter.replaceOpWithNewOp<arith::UIToFPOp>(op, newResultType,
+                                                   adaptor.getFrom());
+    return success();
+  }
+};
+
+struct ConvertRsqrt : public OpConversionPattern<cuda_tile::RsqrtOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::RsqrtOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Type newResultType = getTypeConverter()->convertType(op.getResult().getType());
+    rewriter.replaceOpWithNewOp<math::RsqrtOp>(op, newResultType,
+                                               adaptor.getSource());
+    return success();
+  }
+};
+
+struct ConvertGetNumTileBlocks
+    : public OpConversionPattern<cuda_tile::GetNumTileBlocksOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::GetNumTileBlocksOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto x = tt::GetNumProgramsOp::create(rewriter, op.getLoc(), 0);
+    auto y = tt::GetNumProgramsOp::create(rewriter, op.getLoc(), 1);
+    auto z = tt::GetNumProgramsOp::create(rewriter, op.getLoc(), 2);
+    rewriter.replaceOpWithMultiple(op, {{x.getResult()},
+                                        {y.getResult()},
+                                        {z.getResult()}});
+    return success();
+  }
+};
+
+// reduce %x dim=N (...) { combiner } -> tt.reduce %x dim=N (...) { combiner }.
+// The combiner block args are signature-converted to element scalars; the
+// body ops (and the terminator, via ConvertYield) are converted by the
+// driver afterwards. The `identities` attribute is a forward-pass artifact
+// and is dropped.
+struct ConvertReduce : public OpConversionPattern<cuda_tile::ReduceOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::ReduceOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto newReduce = triton::ReduceOp::create(rewriter, op.getLoc(),
+                                              adaptor.getOperands(),
+                                              op.getDim());
+    Block *oldBody = &op.getRegion().front();
+    // Combiner block args: element scalars (tile<T> -> T).
+    TypeConverter::SignatureConversion sigConversion(
+        oldBody->getNumArguments());
+    for (BlockArgument arg : oldBody->getArguments()) {
+      auto tileTy = cast<cuda_tile::TileType>(arg.getType());
+      sigConversion.addInputs(arg.getArgNumber(),
+                              tileTy.getElementType());
+    }
+    rewriter.applySignatureConversion(oldBody, sigConversion);
+    rewriter.inlineRegionBefore(op.getRegion(), newReduce.getRegion(),
+                                newReduce.getRegion().begin());
+    rewriter.replaceOp(op, newReduce.getResults());
     return success();
   }
 };
@@ -756,6 +834,12 @@ struct ConvertYield : public OpConversionPattern<cuda_tile::YieldOp> {
   LogicalResult
   matchAndRewrite(cuda_tile::YieldOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
+    if (isa<triton::ReduceOp>(op->getParentOp())) {
+      // Terminator of a tt.reduce combiner.
+      rewriter.replaceOpWithNewOp<triton::ReduceReturnOp>(op,
+                                                          adaptor.getOperands());
+      return success();
+    }
     rewriter.replaceOpWithNewOp<scf::YieldOp>(op, adaptor.getOperands());
     return success();
   }
@@ -1172,30 +1256,54 @@ static bool isInsideLoop(Operation *op) {
   return false;
 }
 
+// Shared-memory bytes stock Triton needs to stage this view access's tile
+// for TMA (numElements * elementSize).
+static int64_t tileByteSize(cuda_tile::TileType tileTy) {
+  int64_t numElements = 1;
+  for (int64_t d : tileTy.getShape())
+    numElements *= d;
+  return numElements * (tileTy.getElementType().getIntOrFloatBitWidth() / 8);
+}
+
+// TMA's innermost box dimension transfers at 16-byte granularity; a smaller
+// block (e.g. a 2xf32 rstd store) builds an invalid tensormap that faults
+// with an illegal instruction at runtime.
+static constexpr int64_t kMinTmaTileBytes = 16;
+static bool tmaFits(cuda_tile::TileType tileTy, int64_t maxTmaTileBytes) {
+  int64_t bytes = tileByteSize(tileTy);
+  return bytes >= kMinTmaTileBytes && bytes <= maxTmaTileBytes;
+}
+
 struct ConvertLoadViewTko
     : public OpConversionPattern<cuda_tile::LoadViewTkoOp> {
   // Cache of already-created descriptors, keyed by the tensor-view marker.
   DenseMap<Operation *, Value> &descCache;
   bool plainLoads;
   bool autoPlainLoads;
+  int64_t maxTmaTileBytes;
   ConvertLoadViewTko(const TypeConverter &typeConverter, MLIRContext *context,
                      DenseMap<Operation *, Value> &cache, bool plainLoads,
-                     bool autoPlainLoads)
+                     bool autoPlainLoads, int64_t maxTmaTileBytes)
       : OpConversionPattern(typeConverter, context), descCache(cache),
-        plainLoads(plainLoads), autoPlainLoads(autoPlainLoads) {}
+        plainLoads(plainLoads), autoPlainLoads(autoPlainLoads),
+        maxTmaTileBytes(maxTmaTileBytes) {}
 
   LogicalResult
   matchAndRewrite(cuda_tile::LoadViewTkoOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     if (!op.getResultToken().use_empty())
       return op.emitOpError("POC: used token results are not supported");
-    bool usePlain =
-        plainLoads || (autoPlainLoads && !isInsideLoop(op.getOperation()));
+    bool usePlain = plainLoads || (autoPlainLoads && !isInsideLoop(op.getOperation()));
     auto pviewTy =
         dyn_cast<cuda_tile::PartitionViewType>(op.getView().getType());
     if (!pviewTy)
       return op.emitOpError("POC: load_view_tko is only supported on "
                             "partition views");
+    // Huge tiles do not fit in shared memory for TMA staging; sub-16-byte
+    // tiles are below the TMA minimum transfer size (invalid tensormap).
+    if (auto tileTy = dyn_cast<cuda_tile::TileType>(op.getTile().getType()))
+      if (autoPlainLoads && !tmaFits(tileTy, maxTmaTileBytes))
+        usePlain = true;
     if (pviewTy.getPaddingValue() &&
         pviewTy.getPaddingValue().getValue() != cuda_tile::PaddingValue::zero)
       return op.emitOpError("POC: only zero-padding views are supported "
@@ -1251,24 +1359,28 @@ struct ConvertStoreViewTko
   DenseMap<Operation *, Value> &descCache;
   bool plainLoads;
   bool autoPlainLoads;
+  int64_t maxTmaTileBytes;
   ConvertStoreViewTko(const TypeConverter &typeConverter, MLIRContext *context,
                       DenseMap<Operation *, Value> &cache, bool plainLoads,
-                      bool autoPlainLoads)
+                      bool autoPlainLoads, int64_t maxTmaTileBytes)
       : OpConversionPattern(typeConverter, context), descCache(cache),
-        plainLoads(plainLoads), autoPlainLoads(autoPlainLoads) {}
+        plainLoads(plainLoads), autoPlainLoads(autoPlainLoads),
+        maxTmaTileBytes(maxTmaTileBytes) {}
 
   LogicalResult
   matchAndRewrite(cuda_tile::StoreViewTkoOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     if (!op.getResultToken().use_empty())
       return op.emitOpError("POC: used token results are not supported");
-    bool usePlain =
-        plainLoads || (autoPlainLoads && !isInsideLoop(op.getOperation()));
+    bool usePlain = plainLoads || (autoPlainLoads && !isInsideLoop(op.getOperation()));
     auto pviewTy =
         dyn_cast<cuda_tile::PartitionViewType>(op.getView().getType());
     if (!pviewTy)
       return op.emitOpError("POC: store_view_tko is only supported on "
                             "partition views");
+    if (auto tileTy = dyn_cast<cuda_tile::TileType>(op.getTile().getType()))
+      if (autoPlainLoads && !tmaFits(tileTy, maxTmaTileBytes))
+        usePlain = true;
     auto tviewCast = resolveTensorViewCast(adaptor.getView(), op);
     if (failed(tviewCast))
       return failure();
@@ -1385,6 +1497,108 @@ struct ConvertAssume : public OpConversionPattern<cuda_tile::AssumeOp> {
   }
 };
 
+// Removes token-typed iter args from a for loop: after the loads/stores
+// dropped their token inputs, the token args flow nowhere. This is required
+// for token-threaded loops (`for ... iter_values(%t = %tok) -> (token)`),
+// which have no Triton equivalent (scf.for has no token concept).
+struct DropTokenLoopArgs : public OpRewritePattern<cuda_tile::ForOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::ForOp op,
+                  PatternRewriter &rewriter) const override {
+    auto initValues = op.getInitValues();
+    SmallVector<unsigned> tokenIdxs;
+    for (auto [i, v] : llvm::enumerate(initValues))
+      if (isa<cuda_tile::TokenType>(v.getType()))
+        tokenIdxs.push_back(i);
+    if (tokenIdxs.empty())
+      return failure();
+
+    // All token iter args must be unused inside the body (their only
+    // consumers were the token inputs of the stores, dropped earlier), and
+    // the token results must have no remaining users.
+    // Block args are [loopIdx, iterValues...]: iter value i is block arg
+    // i+1. The continue operands align with the iter values directly.
+    Block *body = &op.getRegion().front();
+    for (unsigned i : tokenIdxs) {
+      BlockArgument arg = body->getArgument(i + 1);
+      if (!arg.use_empty())
+        return failure();
+      if (!op->getResult(i).use_empty()) {
+        llvm::errs() << "DEBUG token result " << i << " has uses\n";
+        return failure();
+      }
+      // And the matching continue operand must be a token.
+      auto cont = cast<cuda_tile::ContinueOp>(body->getTerminator());
+      if (!isa<cuda_tile::TokenType>(cont.getOperand(i).getType())) {
+        llvm::errs() << "DEBUG continue operand " << i << " not token\n";
+        return failure();
+      }
+    }
+
+    // Rebuild the loop without the token iter args, move the body ops over,
+    // and drop the token operands of the continue.
+    SmallVector<Value> newInit;
+    for (auto [i, v] : llvm::enumerate(initValues))
+      if (!isa<cuda_tile::TokenType>(v.getType()))
+        newInit.push_back(v);
+    auto newFor = cuda_tile::ForOp::create(
+        rewriter, op.getLoc(), op.getLowerBound(), op.getUpperBound(),
+        op.getStep(), newInit,
+        [](OpBuilder &b, Location loc, Value, ValueRange) {
+          // Materialize the terminator eagerly: the body must be non-empty
+          // (front()) before the ops are moved in.
+          cuda_tile::ContinueOp::create(b, loc);
+        });
+
+    IRMapping mapping;
+    Block *newBody = &newFor.getRegion().front();
+    unsigned nextArg = 0;
+    for (auto [i, arg] : llvm::enumerate(body->getArguments())) {
+      if (isa<cuda_tile::TokenType>(arg.getType()))
+        continue; // token args are verified unused
+      mapping.map(arg, newBody->getArgument(nextArg++));
+    }
+    while (!isa<cuda_tile::ContinueOp>(body->front())) {
+      Operation *op = &body->front();
+      // Append before the new body's terminator to preserve program order.
+      rewriter.moveOpBefore(op, newBody->getTerminator());
+    }
+    // Remap the moved ops' uses of the old block args (loopIdx included) to
+    // the new ones.
+    for (auto [i, arg] : llvm::enumerate(body->getArguments()))
+      if (!isa<cuda_tile::TokenType>(arg.getType()))
+        rewriter.replaceAllUsesWith(arg, mapping.lookup(
+                                            body->getArgument(i)));
+    // Fix the continue: drop the token operands. The new body already has
+    // the implicit empty ContinueOp terminator; replace it.
+    auto cont = cast<cuda_tile::ContinueOp>(body->getTerminator());
+    SmallVector<Value> newOperands;
+    for (auto [i, v] : llvm::enumerate(cont.getOperands()))
+      if (!isa<cuda_tile::TokenType>(v.getType()))
+        newOperands.push_back(v);
+    auto oldTerminator =
+        cast<cuda_tile::ContinueOp>(newBody->getTerminator());
+    rewriter.setInsertionPointToEnd(newBody);
+    cuda_tile::ContinueOp::create(rewriter, cont.getLoc(), newOperands);
+    rewriter.eraseOp(oldTerminator);
+    rewriter.eraseOp(cont);
+
+    // Token results are dropped (verified unused); the rest map to the new
+    // loop's results.
+    unsigned nextResult = 0;
+    for (auto [i, v] : llvm::enumerate(initValues)) {
+      if (isa<cuda_tile::TokenType>(v.getType()))
+        continue;
+      rewriter.replaceAllUsesWith(op->getResult(i),
+                                  newFor.getResult(nextResult++));
+    }
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
 } // namespace
 
 //===----------------------------------------------------------------------===//
@@ -1398,8 +1612,35 @@ LogicalResult dropTokenInputs(Operation *scope) {
   RewritePatternSet tokenPatterns(context);
   tokenPatterns
       .add<DropLoadTokenInput, DropStoreTokenInput, DropLoadViewTokenInput,
-           DropStoreViewTokenInput, EraseMakeToken, EraseJoinTokens>(context);
-  return applyPatternsGreedily(scope, std::move(tokenPatterns));
+           DropStoreViewTokenInput, DropTokenLoopArgs, EraseMakeToken,
+           EraseJoinTokens>(context);
+  FrozenRewritePatternSet frozen(std::move(tokenPatterns));
+  // Token dropping cascades (store input -> loop iter arg -> make_token)
+  // and greedy rewriting does not re-enqueue parent ops after in-body
+  // changes, so iterate until the token count reaches a fixpoint.
+  auto tokenCount = [&]() {
+    size_t count = 0;
+    scope->walk([&](Operation *op) {
+      for (Type ty : op->getResultTypes())
+        if (isa<cuda_tile::TokenType>(ty))
+          count++;
+      for (Region &region : op->getRegions())
+        for (BlockArgument arg : region.front().getArguments())
+          if (isa<cuda_tile::TokenType>(arg.getType()))
+            count++;
+    });
+    return count;
+  };
+  size_t last = tokenCount();
+  while (last > 0) {
+    if (failed(applyPatternsGreedily(scope, frozen)))
+      return failure();
+    size_t now = tokenCount();
+    if (now == last)
+      break; // no progress; remaining tokens are genuinely used
+    last = now;
+  }
+  return success();
 }
 
 } // namespace
@@ -1484,6 +1725,10 @@ struct ConvertCudaTileToTriton
         ConvertExp,
         ConvertExp2,
         ConvertFma,
+        ConvertIToF,
+        ConvertRsqrt,
+        ConvertGetNumTileBlocks,
+        ConvertReduce,
         ConvertAddI,
         ConvertMulI,
         ConvertSubI,
@@ -1507,7 +1752,8 @@ struct ConvertCudaTileToTriton
         /* clang-format on */
         >(typeConverter, context);
     patterns.add<ConvertLoadViewTko, ConvertStoreViewTko>(
-        typeConverter, context, descCache, plainLoads, autoPlainLoads);
+        typeConverter, context, descCache, plainLoads, autoPlainLoads,
+        maxTmaTileBytes);
     FrozenRewritePatternSet frozen(std::move(patterns));
 
     for (triton::FuncOp func : funcs) {
