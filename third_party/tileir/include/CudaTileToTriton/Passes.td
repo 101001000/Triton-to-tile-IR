@@ -17,10 +17,24 @@ def ConvertCudaTileToTriton : Pass<"convert-cuda-tile-to-triton", "mlir::ModuleO
                              "mlir::math::MathDialect",
                              "mlir::triton::TritonDialect",
                              "mlir::cuda_tile::CudaTileDialect"];
+    let options = [
+    Option<"plainLoads", "plain-loads", "bool",
+           /*default=*/"false",
+           "Lower descriptor (view) loads/stores to plain masked tt.load/"
+           "tt.store instead of TMA descriptors. Avoids the per-copy waits "
+           "stock Triton inserts for loop-free TMA code, needs no global "
+           "scratch allocator, and produces IR any Triton version parses.">,
+    Option<"autoPlainLoads", "auto-plain-loads", "bool",
+           /*default=*/"true",
+           "Choose per access: plain masked loads/stores for view accesses "
+           "outside loops (avoids the per-copy TMA wait serialization) and "
+           "TMA descriptors for accesses nested in loops (pipelining "
+           "friendly). Ignored when plain-loads is set. Pass "
+           "auto-plain-loads=false for TMA everywhere.">
+    ];
 }
 
-def CudaTileDropTokens : Pass<"cuda-tile-drop-tokens", "mlir::ModuleOp"> {
-    let summary = "Remove token usage from CUDA Tile IR";
+def CudaTileDropTokens : Pass<"cuda-tile-drop-tokens", "mlir::ModuleOp"> {    let summary = "Remove token usage from CUDA Tile IR";
     let description = [{
         Drops the `token=` input from token-ordered loads/stores
         (`load_ptr_tko`/`store_ptr_tko`) and erases `make_token` ops once

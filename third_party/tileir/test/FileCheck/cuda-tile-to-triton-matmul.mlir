@@ -1,4 +1,4 @@
-// RUN: triton-cuda-tile-opt %s --pass-pipeline="builtin.module(convert-cuda-tile-to-triton,reconcile-unrealized-casts)" | FileCheck %s
+// RUN: triton-cuda-tile-opt %s --pass-pipeline="builtin.module(convert-cuda-tile-to-triton{auto-plain-loads=false},reconcile-unrealized-casts)" | FileCheck %s
 
 // Test: TMA-descriptor matmul round trip. The kernel uses tensor views,
 // partition views, load_view_tko/store_view_tko (-> tt.make_tensor_desc +

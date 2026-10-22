@@ -207,6 +207,21 @@ struct EraseMakeToken : public OpRewritePattern<cuda_tile::MakeTokenOp> {
   }
 };
 
+// Ditto for token joins: once the stores dropped their token inputs, the
+// join's result is unused.
+struct EraseJoinTokens : public OpRewritePattern<cuda_tile::JoinTokensOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::JoinTokensOp op,
+                  PatternRewriter &rewriter) const override {
+    if (!op->getResult(0).use_empty())
+      return failure();
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
 //===----------------------------------------------------------------------===//
 // Op conversion patterns
 //===----------------------------------------------------------------------===//
@@ -261,7 +276,8 @@ struct ConvertConstant : public OpConversionPattern<cuda_tile::ConstantOp> {
 };
 
 // A rank-0 -> rank-1 reshape is the scalar-to-tensor step of the splat that
-// `convert-triton-to-cuda-tile` emits for `tt.splat`.
+// `convert-triton-to-cuda-tile` emits for `tt.splat`; any other reshape is a
+// general shape change and becomes `tt.reshape`.
 struct ConvertReshape : public OpConversionPattern<cuda_tile::ReshapeOp> {
   using OpConversionPattern::OpConversionPattern;
 
@@ -270,11 +286,17 @@ struct ConvertReshape : public OpConversionPattern<cuda_tile::ReshapeOp> {
                   ConversionPatternRewriter &rewriter) const override {
     auto srcType = op.getSource().getType();
     auto resultType = op.getResult().getType();
-    if (!srcType.getShape().empty() || resultType.getShape().size() != 1)
-      return op.emitOpError("POC: only scalar -> 1-d reshape is supported");
     Type newResultType = getTypeConverter()->convertType(resultType);
-    rewriter.replaceOpWithNewOp<triton::SplatOp>(op, newResultType,
-                                                 adaptor.getSource());
+    if (srcType.getShape().empty()) {
+      if (resultType.getShape().size() != 1)
+        return op.emitOpError("POC: only scalar -> 1-d reshape is supported "
+                              "for scalars");
+      rewriter.replaceOpWithNewOp<triton::SplatOp>(op, newResultType,
+                                                   adaptor.getSource());
+      return success();
+    }
+    rewriter.replaceOpWithNewOp<triton::ReshapeOp>(op, newResultType,
+                                                   adaptor.getSource());
     return success();
   }
 };
@@ -424,6 +446,36 @@ struct ConvertExp : public OpConversionPattern<cuda_tile::ExpOp> {
     Type newResultType = getTypeConverter()->convertType(op.getResult().getType());
     rewriter.replaceOpWithNewOp<math::ExpOp>(op, newResultType,
                                              adaptor.getSource());
+    return success();
+  }
+};
+
+// flush_to_zero is dropped: math.exp2 has no ftz control and the stock
+// Triton frontend emits plain exp2 for `tl.math.exp2` on fp32.
+struct ConvertExp2 : public OpConversionPattern<cuda_tile::Exp2Op> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::Exp2Op op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Type newResultType = getTypeConverter()->convertType(op.getResult().getType());
+    rewriter.replaceOpWithNewOp<math::Exp2Op>(op, newResultType,
+                                              adaptor.getSource());
+    return success();
+  }
+};
+
+struct ConvertFma : public OpConversionPattern<cuda_tile::FmaOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::FmaOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Type newResultType = getTypeConverter()->convertType(op.getResult().getType());
+    rewriter.replaceOpWithNewOp<math::FmaOp>(op, newResultType,
+                                             adaptor.getLhs(),
+                                             adaptor.getRhs(),
+                                             adaptor.getAcc());
     return success();
   }
 };
@@ -823,11 +875,185 @@ resolveTensorViewCast(Value partitionView, Operation *scope) {
 // Creates a `tt.make_tensor_desc` for the tensor view marker cast `tviewCast`
 // (block shape = tile shape of the partition view being loaded/stored) at the
 // marker's position.
+// Expands the tensor-view marker cast into per-dimension shape (i32) and
+// stride (i64) values: dynamic entries come from the cast operands, static
+// ones become constants.
+static FailureOr<std::pair<SmallVector<Value>, SmallVector<Value>>>
+expandViewShapeStrides(ConversionPatternRewriter &rewriter,
+                       UnrealizedConversionCastOp tviewCast) {
+  auto tensorViewTy =
+      cast<cuda_tile::TensorViewType>(tviewCast.getResult(0).getType());
+  unsigned rank = tensorViewTy.getShape().size();
+  unsigned numDynShape = 0, numDynStride = 0;
+  for (int64_t d : tensorViewTy.getShape())
+    if (d == cuda_tile::TensorViewType::kDynamic)
+      numDynShape++;
+  for (int64_t s : tensorViewTy.getStrides())
+    if (s == cuda_tile::TensorViewType::kDynamic)
+      numDynStride++;
+  if (tviewCast.getNumOperands() != 1 + numDynShape + numDynStride)
+    return tviewCast.emitError("POC: unexpected tensor view operand count");
+
+  Location loc = tviewCast.getLoc();
+  unsigned nextOperand = 1;
+  SmallVector<Value> shapes, strides;
+  for (unsigned i = 0; i < rank; ++i) {
+    int64_t dim = tensorViewTy.getShape()[i];
+    if (dim == cuda_tile::TensorViewType::kDynamic) {
+      shapes.push_back(tviewCast.getOperand(nextOperand++));
+    } else {
+      shapes.push_back(arith::ConstantOp::create(
+          rewriter, loc, rewriter.getIntegerType(32),
+          rewriter.getIntegerAttr(rewriter.getIntegerType(32), dim)));
+    }
+  }
+  for (unsigned i = 0; i < rank; ++i) {
+    int64_t stride = tensorViewTy.getStrides()[i];
+    if (stride == cuda_tile::TensorViewType::kDynamic) {
+      // Widen dynamic strides to i64 (the tt.make_tensor_desc / address
+      // math contract).
+      strides.push_back(arith::ExtSIOp::create(
+                            rewriter, loc, rewriter.getIntegerType(64),
+                            tviewCast.getOperand(nextOperand++))
+                            .getResult());
+    } else {
+      strides.push_back(arith::ConstantOp::create(
+          rewriter, loc, rewriter.getIntegerType(64),
+          rewriter.getIntegerAttr(rewriter.getIntegerType(64), stride)));
+    }
+  }
+  return std::make_pair(std::move(shapes), std::move(strides));
+}
+
+// Builds the address tensor and mask for a plain masked load/store that
+// replaces a descriptor access: the block tile `blockShape` at tile
+// coordinates `coords` of the view described by `tviewCast`.
+static FailureOr<std::pair<Value, Value>>
+buildPlainAddressAndMask(ConversionPatternRewriter &rewriter,
+                         UnrealizedConversionCastOp tviewCast,
+                         ValueRange coords, ArrayRef<int64_t> blockShape,
+                         Type elemType) {
+  Location loc = tviewCast.getLoc();
+  auto shapeStrides = expandViewShapeStrides(rewriter, tviewCast);
+  if (failed(shapeStrides))
+    return failure();
+  auto [shapes, strides] = *shapeStrides;
+  unsigned rank = blockShape.size();
+  if (coords.size() != rank)
+    return tviewCast.emitError("POC: index count does not match rank");
+
+  Value ptr = tviewCast.getOperand(0);
+  if (!isa<triton::PointerType>(ptr.getType()))
+    return tviewCast.emitError("POC: descriptor base pointer was not "
+                               "converted to a Triton pointer");
+
+  auto blockTy = RankedTensorType::get(blockShape, elemType);
+  auto i1BlockTy = RankedTensorType::get(blockShape, rewriter.getI1Type());
+  auto i64BlockTy = RankedTensorType::get(blockShape, rewriter.getIntegerType(64));
+
+  // Scalar part: dims with a single element contribute a constant offset to
+  // the base pointer.
+  for (unsigned d = 0; d < rank; ++d) {
+    if (blockShape[d] != 1)
+      continue;
+    auto coordTy = dyn_cast<IntegerType>(coords[d].getType());
+    if (!coordTy)
+      return tviewCast.emitError("POC: indices must be scalar integers");
+    auto coord64 =
+        arith::ExtSIOp::create(rewriter, loc, rewriter.getIntegerType(64),
+                               coords[d]);
+    auto scaled = arith::MulIOp::create(rewriter, loc, coord64, strides[d]);
+    ptr = triton::AddPtrOp::create(rewriter, loc, ptr.getType(), ptr,
+                                   scaled.getResult());
+  }
+
+  // Tensor part: per-dim element indices and bounds masks, broadcast to the
+  // block shape.
+  Value mask;
+  Value linearOffset;
+  for (unsigned d = 0; d < rank; ++d) {
+    if (blockShape[d] == 1) {
+      // Mask contribution for unit blocks: coord < shape[dim].
+      auto inBounds = arith::CmpIOp::create(
+          rewriter, loc, arith::CmpIPredicate::slt, coords[d], shapes[d]);
+      Value maskFull = triton::SplatOp::create(rewriter, loc, i1BlockTy,
+                                               inBounds.getResult());
+      mask = mask ? arith::AndIOp::create(rewriter, loc, mask, maskFull).getResult()
+                  : maskFull;
+      continue;
+    }
+    // idx = coord * blockSize + arange(0, blockSize), as a 1-d i32 tensor.
+    auto coordTy = dyn_cast<IntegerType>(coords[d].getType());
+    if (!coordTy)
+      return tviewCast.emitError("POC: indices must be scalar integers");
+    auto scaledCoord = arith::MulIOp::create(
+        rewriter, loc, coords[d],
+        arith::ConstantOp::create(rewriter, loc, coords[d].getType(),
+                                  rewriter.getIntegerAttr(coordTy,
+                                                          blockShape[d])));
+    auto rangeTy = RankedTensorType::get({blockShape[d]}, coordTy);
+    auto range = triton::MakeRangeOp::create(rewriter, loc, rangeTy,
+                                             /*start=*/0, /*end=*/blockShape[d]);
+    auto idx = arith::AddIOp::create(
+        rewriter, loc, range,
+        triton::SplatOp::create(rewriter, loc, rangeTy, scaledCoord.getResult()));
+
+    // Mask: idx < shape[dim], broadcast to the block shape.
+    auto shapeSplat = triton::SplatOp::create(rewriter, loc, rangeTy,
+                                              shapes[d]);
+    auto mask1D = arith::CmpIOp::create(
+        rewriter, loc, rangeTy.clone(rewriter.getI1Type()),
+        arith::CmpIPredicate::slt, idx, shapeSplat);
+    SmallVector<int64_t> midShape(rank, 1);
+    midShape[d] = blockShape[d];
+    auto maskMid = tt::ReshapeOp::create(
+        rewriter, loc, RankedTensorType::get(midShape, rewriter.getI1Type()),
+        mask1D, /*allowReorder=*/true);
+    auto maskFull = tt::BroadcastOp::create(rewriter, loc, i1BlockTy, maskMid);
+    mask = mask ? arith::AndIOp::create(rewriter, loc, mask, maskFull).getResult()
+                : maskFull.getResult();
+
+    // Offset contribution: idx * stride, broadcast to the block shape.
+    auto idx64 = arith::ExtSIOp::create(
+        rewriter, loc, rangeTy.clone(rewriter.getIntegerType(64)), idx);
+    auto strideSplat = triton::SplatOp::create(
+        rewriter, loc, rangeTy.clone(rewriter.getIntegerType(64)), strides[d]);
+    auto off1D = arith::MulIOp::create(rewriter, loc, idx64, strideSplat);
+    auto offMid = tt::ReshapeOp::create(
+        rewriter, loc,
+        RankedTensorType::get(midShape, rewriter.getIntegerType(64)), off1D,
+        /*allowReorder=*/true);
+    auto offFull = tt::BroadcastOp::create(rewriter, loc, i64BlockTy, offMid);
+    linearOffset =
+        linearOffset
+            ? arith::AddIOp::create(rewriter, loc, linearOffset, offFull)
+                  .getResult()
+            : offFull.getResult();
+  }
+  if (!linearOffset)
+    linearOffset = arith::ConstantOp::create(
+        rewriter, loc, i64BlockTy,
+        DenseElementsAttr::get(i64BlockTy, rewriter.getI64IntegerAttr(0)));
+
+  auto ptrTensorTy = RankedTensorType::get(blockShape, ptr.getType());
+  auto ptrTensor = triton::AddPtrOp::create(
+      rewriter, loc, ptrTensorTy,
+      triton::SplatOp::create(rewriter, loc, ptrTensorTy, ptr), linearOffset);
+  return std::make_pair(ptrTensor.getResult(), mask);
+}
+
 static FailureOr<Value>
 buildDescriptor(ConversionPatternRewriter &rewriter,
                 UnrealizedConversionCastOp tviewCast,
-                ArrayRef<int64_t> blockShape) {
+                ArrayRef<int64_t> blockShape,
+                DenseMap<Operation *, Value> &descCache) {
   Location loc = tviewCast.getLoc();
+  // One descriptor per distinct tensor view: partition views over the same
+  // tensor view share it (the original kernel created it once, too). Check
+  // before building anything so cache hits leave no dead code behind.
+  auto cached = descCache.find(tviewCast);
+  if (cached != descCache.end())
+    return cached->second;
   // Everything the descriptor needs is created at the tensor-view marker's
   // position so the descriptor is not re-created inside loops (the marker is
   // outside any loop by construction and its operands dominate it).
@@ -906,6 +1132,7 @@ buildDescriptor(ConversionPatternRewriter &rewriter,
       rewriter, loc, ptr, shape, strides,
       llvm::SmallVector<int32_t>(blockShape.begin(), blockShape.end()),
       /*isSignedInteger=*/false, triton::PaddingOption::PAD_ZERO);
+  descCache.try_emplace(tviewCast, desc.getResult());
   return desc.getResult();
 }
 
@@ -934,15 +1161,36 @@ descriptorOffsets(ConversionPatternRewriter &rewriter, Operation *op,
   return offsets;
 }
 
+// True if the op is nested inside a loop: TMA descriptor copies are only
+// worth their setup/waits there, where the software pipeliner can overlap
+// them. Loop-free accesses are faster as plain masked loads.
+static bool isInsideLoop(Operation *op) {
+  for (Operation *parent = op->getParentOp(); parent;
+       parent = parent->getParentOp())
+    if (isa<scf::ForOp, cuda_tile::ForOp>(parent))
+      return true;
+  return false;
+}
+
 struct ConvertLoadViewTko
     : public OpConversionPattern<cuda_tile::LoadViewTkoOp> {
-  using OpConversionPattern::OpConversionPattern;
+  // Cache of already-created descriptors, keyed by the tensor-view marker.
+  DenseMap<Operation *, Value> &descCache;
+  bool plainLoads;
+  bool autoPlainLoads;
+  ConvertLoadViewTko(const TypeConverter &typeConverter, MLIRContext *context,
+                     DenseMap<Operation *, Value> &cache, bool plainLoads,
+                     bool autoPlainLoads)
+      : OpConversionPattern(typeConverter, context), descCache(cache),
+        plainLoads(plainLoads), autoPlainLoads(autoPlainLoads) {}
 
   LogicalResult
   matchAndRewrite(cuda_tile::LoadViewTkoOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     if (!op.getResultToken().use_empty())
       return op.emitOpError("POC: used token results are not supported");
+    bool usePlain =
+        plainLoads || (autoPlainLoads && !isInsideLoop(op.getOperation()));
     auto pviewTy =
         dyn_cast<cuda_tile::PartitionViewType>(op.getView().getType());
     if (!pviewTy)
@@ -951,14 +1199,37 @@ struct ConvertLoadViewTko
     if (pviewTy.getPaddingValue() &&
         pviewTy.getPaddingValue().getValue() != cuda_tile::PaddingValue::zero)
       return op.emitOpError("POC: only zero-padding views are supported "
-                            "(Triton descriptors pad with zero)");
+                            "(plain loads pad with zero)");
     auto tviewCast = resolveTensorViewCast(adaptor.getView(), op);
     if (failed(tviewCast))
       return failure();
 
     SmallVector<int64_t> blockShape(pviewTy.getTileShape().asArrayRef().begin(),
                                     pviewTy.getTileShape().asArrayRef().end());
-    auto desc = buildDescriptor(rewriter, *tviewCast, blockShape);
+    Type newResultType = getTypeConverter()->convertType(op.getTile().getType());
+    auto elemType =
+        cast<RankedTensorType>(newResultType).getElementType();
+
+    if (usePlain) {
+      auto address = buildPlainAddressAndMask(rewriter, *tviewCast,
+                                              adaptor.getIndex(), blockShape,
+                                              elemType);
+      if (failed(address))
+        return failure();
+      auto zero = arith::ConstantOp::create(
+          rewriter, op.getLoc(), elemType, rewriter.getZeroAttr(elemType));
+      auto zeroSplat = triton::SplatOp::create(
+          rewriter, op.getLoc(),
+          RankedTensorType::get(blockShape, elemType), zero.getResult());
+      auto load = triton::LoadOp::create(rewriter, op.getLoc(), newResultType,
+                                         address->first, address->second,
+                                         zeroSplat, Attribute(),
+                                         /*isVolatile=*/false);
+      rewriter.replaceOpWithMultiple(op, {{load.getResult()}, {}});
+      return success();
+    }
+
+    auto desc = buildDescriptor(rewriter, *tviewCast, blockShape, descCache);
     if (failed(desc))
       return failure();
 
@@ -967,7 +1238,6 @@ struct ConvertLoadViewTko
     if (failed(offsets))
       return failure();
 
-    Type newResultType = getTypeConverter()->convertType(op.getTile().getType());
     auto load = triton::DescriptorLoadOp::create(rewriter, op.getLoc(),
                                                  newResultType, *desc,
                                                  *offsets, Attribute());
@@ -978,13 +1248,22 @@ struct ConvertLoadViewTko
 
 struct ConvertStoreViewTko
     : public OpConversionPattern<cuda_tile::StoreViewTkoOp> {
-  using OpConversionPattern::OpConversionPattern;
+  DenseMap<Operation *, Value> &descCache;
+  bool plainLoads;
+  bool autoPlainLoads;
+  ConvertStoreViewTko(const TypeConverter &typeConverter, MLIRContext *context,
+                      DenseMap<Operation *, Value> &cache, bool plainLoads,
+                      bool autoPlainLoads)
+      : OpConversionPattern(typeConverter, context), descCache(cache),
+        plainLoads(plainLoads), autoPlainLoads(autoPlainLoads) {}
 
   LogicalResult
   matchAndRewrite(cuda_tile::StoreViewTkoOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     if (!op.getResultToken().use_empty())
       return op.emitOpError("POC: used token results are not supported");
+    bool usePlain =
+        plainLoads || (autoPlainLoads && !isInsideLoop(op.getOperation()));
     auto pviewTy =
         dyn_cast<cuda_tile::PartitionViewType>(op.getView().getType());
     if (!pviewTy)
@@ -996,7 +1275,22 @@ struct ConvertStoreViewTko
 
     SmallVector<int64_t> blockShape(pviewTy.getTileShape().asArrayRef().begin(),
                                     pviewTy.getTileShape().asArrayRef().end());
-    auto desc = buildDescriptor(rewriter, *tviewCast, blockShape);
+
+    if (usePlain) {
+      auto elemType =
+          cast<RankedTensorType>(adaptor.getTile().getType()).getElementType();
+      auto address = buildPlainAddressAndMask(rewriter, *tviewCast,
+                                              adaptor.getIndex(), blockShape,
+                                              elemType);
+      if (failed(address))
+        return failure();
+      triton::StoreOp::create(rewriter, op.getLoc(), address->first,
+                              adaptor.getTile(), address->second);
+      rewriter.replaceOpWithMultiple(op, {{}});
+      return success();
+    }
+
+    auto desc = buildDescriptor(rewriter, *tviewCast, blockShape, descCache);
     if (failed(desc))
       return failure();
 
@@ -1104,7 +1398,7 @@ LogicalResult dropTokenInputs(Operation *scope) {
   RewritePatternSet tokenPatterns(context);
   tokenPatterns
       .add<DropLoadTokenInput, DropStoreTokenInput, DropLoadViewTokenInput,
-           DropStoreViewTokenInput, EraseMakeToken>(context);
+           DropStoreViewTokenInput, EraseMakeToken, EraseJoinTokens>(context);
   return applyPatternsGreedily(scope, std::move(tokenPatterns));
 }
 
@@ -1171,6 +1465,8 @@ struct ConvertCudaTileToTriton
     target.addLegalOp<UnrealizedConversionCastOp>();
 
     RewritePatternSet patterns(context);
+    // Descriptors are shared across all views of the same tensor view.
+    DenseMap<Operation *, Value> descCache;
     patterns.add<
         /* clang-format off */
         ConvertAssume,
@@ -1186,6 +1482,8 @@ struct ConvertCudaTileToTriton
         ConvertMulF,
         ConvertNegF,
         ConvertExp,
+        ConvertExp2,
+        ConvertFma,
         ConvertAddI,
         ConvertMulI,
         ConvertSubI,
@@ -1205,11 +1503,11 @@ struct ConvertCudaTileToTriton
         ConvertMmaF,
         ConvertMakeTensorView,
         ConvertMakePartitionView,
-        ConvertLoadViewTko,
-        ConvertStoreViewTko,
         ConvertGetIndexSpaceShape
         /* clang-format on */
         >(typeConverter, context);
+    patterns.add<ConvertLoadViewTko, ConvertStoreViewTko>(
+        typeConverter, context, descCache, plainLoads, autoPlainLoads);
     FrozenRewritePatternSet frozen(std::move(patterns));
 
     for (triton::FuncOp func : funcs) {
