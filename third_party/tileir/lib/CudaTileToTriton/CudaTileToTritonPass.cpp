@@ -788,6 +788,25 @@ struct ConvertMinI : public OpConversionPattern<cuda_tile::MinIOp> {
   }
 };
 
+struct ConvertMaxI : public OpConversionPattern<cuda_tile::MaxIOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::MaxIOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Type newResultType = getTypeConverter()->convertType(op.getResult().getType());
+    if (op.getSignedness() == cuda_tile::Signedness::Signed)
+      rewriter.replaceOpWithNewOp<arith::MaxSIOp>(op, newResultType,
+                                                  adaptor.getLhs(),
+                                                  adaptor.getRhs());
+    else
+      rewriter.replaceOpWithNewOp<arith::MaxUIOp>(op, newResultType,
+                                                  adaptor.getLhs(),
+                                                  adaptor.getRhs());
+    return success();
+  }
+};
+
 struct ConvertCmpI : public OpConversionPattern<cuda_tile::CmpIOp> {
   using OpConversionPattern::OpConversionPattern;
 
@@ -1065,16 +1084,31 @@ static FailureOr<std::pair<Value, Value>>
 buildPlainAddressAndMask(ConversionPatternRewriter &rewriter,
                          UnrealizedConversionCastOp tviewCast,
                          ValueRange coords, ArrayRef<int64_t> blockShape,
-                         Type elemType) {
+                         ArrayRef<int32_t> dimMap, Type elemType) {
   Location loc = tviewCast.getLoc();
   auto shapeStrides = expandViewShapeStrides(rewriter, tviewCast);
   if (failed(shapeStrides))
     return failure();
-  auto [shapes, strides] = *shapeStrides;
+  auto shapeStridesVal = *shapeStrides;
+  SmallVector<Value> viewShapes = std::move(shapeStridesVal.first);
+  SmallVector<Value> viewStrides = std::move(shapeStridesVal.second);
   unsigned rank = blockShape.size();
   if (coords.size() != rank)
     return tviewCast.emitError("POC: index count does not match rank");
-
+  // dim_map: tile dim i corresponds to tensor view dim dimMap[i] (identity
+  // when absent). All per-dim lookups below go through it.
+  SmallVector<int32_t> dimMapV(dimMap.begin(), dimMap.end());
+  if (dimMapV.empty())
+    for (unsigned i = 0; i < rank; ++i)
+      dimMapV.push_back((int32_t)i);
+  if (dimMapV.size() != rank)
+    return tviewCast.emitError("POC: dim_map size does not match rank");
+  auto shapeOf = [&](unsigned tileDim) -> Value {
+    return viewShapes[dimMapV[tileDim]];
+  };
+  auto strideOf = [&](unsigned tileDim) -> Value {
+    return viewStrides[dimMapV[tileDim]];
+  };
   Value ptr = tviewCast.getOperand(0);
   if (!isa<triton::PointerType>(ptr.getType()))
     return tviewCast.emitError("POC: descriptor base pointer was not "
@@ -1095,7 +1129,7 @@ buildPlainAddressAndMask(ConversionPatternRewriter &rewriter,
     auto coord64 =
         arith::ExtSIOp::create(rewriter, loc, rewriter.getIntegerType(64),
                                coords[d]);
-    auto scaled = arith::MulIOp::create(rewriter, loc, coord64, strides[d]);
+    auto scaled = arith::MulIOp::create(rewriter, loc, coord64, strideOf(d));
     ptr = triton::AddPtrOp::create(rewriter, loc, ptr.getType(), ptr,
                                    scaled.getResult());
   }
@@ -1108,7 +1142,7 @@ buildPlainAddressAndMask(ConversionPatternRewriter &rewriter,
     if (blockShape[d] == 1) {
       // Mask contribution for unit blocks: coord < shape[dim].
       auto inBounds = arith::CmpIOp::create(
-          rewriter, loc, arith::CmpIPredicate::slt, coords[d], shapes[d]);
+          rewriter, loc, arith::CmpIPredicate::slt, coords[d], shapeOf(d));
       Value maskFull = triton::SplatOp::create(rewriter, loc, i1BlockTy,
                                                inBounds.getResult());
       mask = mask ? arith::AndIOp::create(rewriter, loc, mask, maskFull).getResult()
@@ -1133,7 +1167,7 @@ buildPlainAddressAndMask(ConversionPatternRewriter &rewriter,
 
     // Mask: idx < shape[dim], broadcast to the block shape.
     auto shapeSplat = triton::SplatOp::create(rewriter, loc, rangeTy,
-                                              shapes[d]);
+                                              shapeOf(d));
     auto mask1D = arith::CmpIOp::create(
         rewriter, loc, rangeTy.clone(rewriter.getI1Type()),
         arith::CmpIPredicate::slt, idx, shapeSplat);
@@ -1150,7 +1184,7 @@ buildPlainAddressAndMask(ConversionPatternRewriter &rewriter,
     auto idx64 = arith::ExtSIOp::create(
         rewriter, loc, rangeTy.clone(rewriter.getIntegerType(64)), idx);
     auto strideSplat = triton::SplatOp::create(
-        rewriter, loc, rangeTy.clone(rewriter.getIntegerType(64)), strides[d]);
+        rewriter, loc, rangeTy.clone(rewriter.getIntegerType(64)), strideOf(d));
     auto off1D = arith::MulIOp::create(rewriter, loc, idx64, strideSplat);
     auto offMid = tt::ReshapeOp::create(
         rewriter, loc,
@@ -1317,6 +1351,15 @@ static int64_t tileByteSize(cuda_tile::TileType tileTy) {
 // TMA's innermost box dimension transfers at 16-byte granularity; a smaller
 // block (e.g. a 2xf32 rstd store) builds an invalid tensormap that faults
 // with an illegal instruction at runtime.
+// A non-identity dim_map is a transposed fragment: its innermost tile dim
+// is not memory-contiguous, which no TMA descriptor can express.
+static bool isIdentityDimMap(::llvm::ArrayRef<int32_t> dimMap) {
+  for (auto [i, v] : llvm::enumerate(dimMap))
+    if (v != (int32_t)i)
+      return false;
+  return true;
+}
+
 static constexpr int64_t kMinTmaTileBytes = 16;
 static bool tmaFits(cuda_tile::TileType tileTy, int64_t maxTmaTileBytes) {
   int64_t bytes = tileByteSize(tileTy);
@@ -1356,6 +1399,10 @@ struct ConvertLoadViewTko
                              cuda_tile::PaddingValue::neg_inf;
     if (negInfPadding)
       usePlain = true;
+    // A non-identity dim_map is a transposed fragment: its innermost tile dim
+    // is not memory-contiguous, which no TMA descriptor can express.
+    if (!isIdentityDimMap(pviewTy.getDimMap()))
+      usePlain = true;
     if (auto tileTy = dyn_cast<cuda_tile::TileType>(op.getTile().getType()))
       if (autoPlainLoads && !tmaFits(tileTy, maxTmaTileBytes))
         usePlain = true;
@@ -1376,9 +1423,9 @@ struct ConvertLoadViewTko
         cast<RankedTensorType>(newResultType).getElementType();
 
     if (usePlain) {
-      auto address = buildPlainAddressAndMask(rewriter, *tviewCast,
-                                              adaptor.getIndex(), blockShape,
-                                              elemType);
+      auto address = buildPlainAddressAndMask(
+          rewriter, *tviewCast, adaptor.getIndex(), blockShape,
+          pviewTy.getDimMap(), elemType);
       if (failed(address))
         return failure();
       // The view's padding value becomes the `other` operand (neg_inf is
@@ -1451,6 +1498,8 @@ struct ConvertStoreViewTko
     if (auto tileTy = dyn_cast<cuda_tile::TileType>(op.getTile().getType()))
       if (autoPlainLoads && !tmaFits(tileTy, maxTmaTileBytes))
         usePlain = true;
+    if (!isIdentityDimMap(pviewTy.getDimMap()))
+      usePlain = true;
     auto tviewCast = resolveTensorViewCast(adaptor.getView(), op);
     if (failed(tviewCast))
       return failure();
@@ -1461,9 +1510,9 @@ struct ConvertStoreViewTko
     if (usePlain) {
       auto elemType =
           cast<RankedTensorType>(adaptor.getTile().getType()).getElementType();
-      auto address = buildPlainAddressAndMask(rewriter, *tviewCast,
-                                              adaptor.getIndex(), blockShape,
-                                              elemType);
+      auto address = buildPlainAddressAndMask(
+          rewriter, *tviewCast, adaptor.getIndex(), blockShape,
+          pviewTy.getDimMap(), elemType);
       if (failed(address))
         return failure();
       triton::StoreOp::create(rewriter, op.getLoc(), address->first,
@@ -1827,6 +1876,7 @@ struct ConvertCudaTileToTriton
         ConvertDivI,
         ConvertRemI,
         ConvertMinI,
+        ConvertMaxI,
         ConvertCmpI,
         ConvertAndI,
         ConvertXOrI,
