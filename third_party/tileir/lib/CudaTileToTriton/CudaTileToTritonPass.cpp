@@ -44,6 +44,8 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include <limits>
+
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -284,10 +286,14 @@ struct ConvertReshape : public OpConversionPattern<cuda_tile::ReshapeOp> {
   LogicalResult
   matchAndRewrite(cuda_tile::ReshapeOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    auto srcType = op.getSource().getType();
+    // Use the untyped operand: op.getSource() is a typed accessor that
+    // asserts when the clone's operand was converted (e.g. a scalar entry
+    // arg tile<f32> -> f32 feeding a reshape). A non-tile operand type
+    // means the source is already a converted scalar.
+    auto srcType = dyn_cast<cuda_tile::TileType>(op->getOperand(0).getType());
     auto resultType = op.getResult().getType();
     Type newResultType = getTypeConverter()->convertType(resultType);
-    if (srcType.getShape().empty()) {
+    if (!srcType || srcType.getShape().empty()) {
       // Scalar source: this is the materialization of a scalar value into a
       // tensor (the splat step of `convert-triton-to-cuda-tile`).
       rewriter.replaceOpWithNewOp<triton::SplatOp>(op, newResultType,
@@ -417,8 +423,28 @@ struct ConvertMulF : public OpConversionPattern<cuda_tile::MulFOp> {
   }
 };
 
-struct ConvertNegF : public OpConversionPattern<cuda_tile::NegFOp> {
+// subf: nearest_even is the IEEE default that arith.subf implements; other
+// rounding modes are rejected (POC).
+struct ConvertSubF : public OpConversionPattern<cuda_tile::SubFOp> {
   using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::SubFOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto rounding = op->getAttrOfType<cuda_tile::RoundingModeAttr>(
+        cuda_tile::SubFOp::getRoundingModeAttrName(op->getName()));
+    if (rounding &&
+        rounding.getValue() != cuda_tile::RoundingMode::NEAREST_EVEN)
+      return op.emitOpError("POC: subf rounding modes are not supported");
+    Type newResultType = getTypeConverter()->convertType(op.getResult().getType());
+    rewriter.replaceOpWithNewOp<arith::SubFOp>(op, newResultType,
+                                               adaptor.getLhs(),
+                                               adaptor.getRhs());
+    return success();
+  }
+};
+
+struct ConvertNegF : public OpConversionPattern<cuda_tile::NegFOp> {  using OpConversionPattern::OpConversionPattern;
 
   LogicalResult
   matchAndRewrite(cuda_tile::NegFOp op, OpAdaptor adaptor,
@@ -506,6 +532,28 @@ struct ConvertRsqrt : public OpConversionPattern<cuda_tile::RsqrtOp> {
     Type newResultType = getTypeConverter()->convertType(op.getResult().getType());
     rewriter.replaceOpWithNewOp<math::RsqrtOp>(op, newResultType,
                                                adaptor.getSource());
+    return success();
+  }
+};
+
+// maxf: propagate_nan matches arith.maximumf semantics; the canonical-nan
+// variant matches arith.maxnumf (the forward pass maps them back the same
+// way).
+struct ConvertMaxF : public OpConversionPattern<cuda_tile::MaxFOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::MaxFOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Type newResultType = getTypeConverter()->convertType(op.getResult().getType());
+    if (op.getPropagateNan())
+      rewriter.replaceOpWithNewOp<arith::MaximumFOp>(op, newResultType,
+                                                     adaptor.getLhs(),
+                                                     adaptor.getRhs());
+    else
+      rewriter.replaceOpWithNewOp<arith::MaxNumFOp>(op, newResultType,
+                                                    adaptor.getLhs(),
+                                                    adaptor.getRhs());
     return success();
   }
 };
@@ -609,7 +657,8 @@ struct ConvertFToF : public OpConversionPattern<cuda_tile::FToFOp> {
   LogicalResult
   matchAndRewrite(cuda_tile::FToFOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    auto fromType = cast<cuda_tile::TileType>(op.getFrom().getType());
+    // Untyped operand (see ConvertReshape); the result type is original.
+    auto fromType = cast<cuda_tile::TileType>(op->getOperand(0).getType());
     auto toType = cast<cuda_tile::TileType>(op.getResult().getType());
     unsigned fromWidth = fromType.getElementType().getIntOrFloatBitWidth();
     unsigned toWidth = toType.getElementType().getIntOrFloatBitWidth();
@@ -1300,14 +1349,22 @@ struct ConvertLoadViewTko
       return op.emitOpError("POC: load_view_tko is only supported on "
                             "partition views");
     // Huge tiles do not fit in shared memory for TMA staging; sub-16-byte
-    // tiles are below the TMA minimum transfer size (invalid tensormap).
+    // tiles are below the TMA minimum transfer size (invalid tensormap);
+    // non-zero padding has no descriptor equivalent (plain 'other').
+    bool negInfPadding = pviewTy.getPaddingValue() &&
+                         pviewTy.getPaddingValue().getValue() ==
+                             cuda_tile::PaddingValue::neg_inf;
+    if (negInfPadding)
+      usePlain = true;
     if (auto tileTy = dyn_cast<cuda_tile::TileType>(op.getTile().getType()))
       if (autoPlainLoads && !tmaFits(tileTy, maxTmaTileBytes))
         usePlain = true;
     if (pviewTy.getPaddingValue() &&
-        pviewTy.getPaddingValue().getValue() != cuda_tile::PaddingValue::zero)
-      return op.emitOpError("POC: only zero-padding views are supported "
-                            "(plain loads pad with zero)");
+        pviewTy.getPaddingValue().getValue() != cuda_tile::PaddingValue::zero &&
+        pviewTy.getPaddingValue().getValue() != cuda_tile::PaddingValue::neg_inf)
+      return op.emitOpError("POC: only zero/neg-inf padding views are "
+                            "supported (plain loads use the padding as "
+                            "'other'; descriptors pad with zero)");
     auto tviewCast = resolveTensorViewCast(adaptor.getView(), op);
     if (failed(tviewCast))
       return failure();
@@ -1324,18 +1381,31 @@ struct ConvertLoadViewTko
                                               elemType);
       if (failed(address))
         return failure();
-      auto zero = arith::ConstantOp::create(
-          rewriter, op.getLoc(), elemType, rewriter.getZeroAttr(elemType));
-      auto zeroSplat = triton::SplatOp::create(
+      // The view's padding value becomes the `other` operand (neg_inf is
+      // the softmax idiom; zero is the default).
+      TypedAttr otherAttr =
+          (pviewTy.getPaddingValue() &&
+           pviewTy.getPaddingValue().getValue() ==
+               cuda_tile::PaddingValue::neg_inf)
+              ? FloatAttr::get(elemType, -std::numeric_limits<double>::infinity())
+              : rewriter.getZeroAttr(elemType);
+      auto otherScalar =
+          arith::ConstantOp::create(rewriter, op.getLoc(), elemType, otherAttr);
+      auto otherSplat = triton::SplatOp::create(
           rewriter, op.getLoc(),
-          RankedTensorType::get(blockShape, elemType), zero.getResult());
+          RankedTensorType::get(blockShape, elemType), otherScalar);
       auto load = triton::LoadOp::create(rewriter, op.getLoc(), newResultType,
                                          address->first, address->second,
-                                         zeroSplat, Attribute(),
+                                         otherSplat, Attribute(),
                                          /*isVolatile=*/false);
       rewriter.replaceOpWithMultiple(op, {{load.getResult()}, {}});
       return success();
     }
+    // Descriptor path requires zero padding (Triton descriptors).
+    if (pviewTy.getPaddingValue() &&
+        pviewTy.getPaddingValue().getValue() != cuda_tile::PaddingValue::zero)
+      return op.emitOpError("POC: descriptor loads only support zero "
+                            "padding; use plain-loads for this view");
 
     auto desc = buildDescriptor(rewriter, *tviewCast, blockShape, descCache);
     if (failed(desc))
@@ -1497,6 +1567,34 @@ struct ConvertAssume : public OpConversionPattern<cuda_tile::AssumeOp> {
   }
 };
 
+// Token operands of `continue` are pure ordering plumbing: the loop's
+// token result is only ever consumed by another continue or a nested
+// loop's token init, both of which are dropped too. Dropping them first
+// breaks the inner/outer cycle in nested token loops (the inner loop's
+// token result is the outer body's `continue` operand), letting
+// DropTokenLoopArgs rewrite in any order.
+struct DropContinueTokenOperands
+    : public OpRewritePattern<cuda_tile::ContinueOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::ContinueOp op,
+                  PatternRewriter &rewriter) const override {
+    bool hasToken = false;
+    for (Value v : op.getOperands())
+      if (isa<cuda_tile::TokenType>(v.getType()))
+        hasToken = true;
+    if (!hasToken)
+      return failure();
+    SmallVector<Value> newOperands;
+    for (Value v : op.getOperands())
+      if (!isa<cuda_tile::TokenType>(v.getType()))
+        newOperands.push_back(v);
+    rewriter.replaceOpWithNewOp<cuda_tile::ContinueOp>(op, newOperands);
+    return success();
+  }
+};
+
 // Removes token-typed iter args from a for loop: after the loads/stores
 // dropped their token inputs, the token args flow nowhere. This is required
 // for token-threaded loops (`for ... iter_values(%t = %tok) -> (token)`),
@@ -1515,26 +1613,18 @@ struct DropTokenLoopArgs : public OpRewritePattern<cuda_tile::ForOp> {
     if (tokenIdxs.empty())
       return failure();
 
-    // All token iter args must be unused inside the body (their only
-    // consumers were the token inputs of the stores, dropped earlier), and
-    // the token results must have no remaining users.
-    // Block args are [loopIdx, iterValues...]: iter value i is block arg
-    // i+1. The continue operands align with the iter values directly.
+    // Token plumbing is being deleted wholesale, so any remaining uses of a
+    // token arg or token result are redirected to the loop's token init
+    // value (always dominance-valid: the init is defined before the loop).
+    // Typical uses: a nested token loop's init (arg) and the enclosing
+    // loop's `continue` (result) — both dropped when those loops rewrite.
+    // Note the block args are [loopIdx, iterValues...]: iter value i lives
+    // at block arg i+1.
     Block *body = &op.getRegion().front();
     for (unsigned i : tokenIdxs) {
-      BlockArgument arg = body->getArgument(i + 1);
-      if (!arg.use_empty())
-        return failure();
-      if (!op->getResult(i).use_empty()) {
-        llvm::errs() << "DEBUG token result " << i << " has uses\n";
-        return failure();
-      }
-      // And the matching continue operand must be a token.
-      auto cont = cast<cuda_tile::ContinueOp>(body->getTerminator());
-      if (!isa<cuda_tile::TokenType>(cont.getOperand(i).getType())) {
-        llvm::errs() << "DEBUG continue operand " << i << " not token\n";
-        return failure();
-      }
+      Value init = op.getInitValues()[i];
+      rewriter.replaceAllUsesWith(body->getArgument(i + 1), init);
+      rewriter.replaceAllUsesWith(op->getResult(i), init);
     }
 
     // Rebuild the loop without the token iter args, move the body ops over,
@@ -1612,8 +1702,8 @@ LogicalResult dropTokenInputs(Operation *scope) {
   RewritePatternSet tokenPatterns(context);
   tokenPatterns
       .add<DropLoadTokenInput, DropStoreTokenInput, DropLoadViewTokenInput,
-           DropStoreViewTokenInput, DropTokenLoopArgs, EraseMakeToken,
-           EraseJoinTokens>(context);
+           DropStoreViewTokenInput, DropContinueTokenOperands,
+           DropTokenLoopArgs, EraseMakeToken, EraseJoinTokens>(context);
   FrozenRewritePatternSet frozen(std::move(tokenPatterns));
   // Token dropping cascades (store input -> loop iter arg -> make_token)
   // and greedy rewriting does not re-enqueue parent ops after in-body
@@ -1719,6 +1809,7 @@ struct ConvertCudaTileToTriton
         ConvertLoadPtrTko,
         ConvertStorePtrTko,
         ConvertAddF,
+        ConvertSubF,
         ConvertDivF,
         ConvertMulF,
         ConvertNegF,
@@ -1727,6 +1818,7 @@ struct ConvertCudaTileToTriton
         ConvertFma,
         ConvertIToF,
         ConvertRsqrt,
+        ConvertMaxF,
         ConvertGetNumTileBlocks,
         ConvertReduce,
         ConvertAddI,
