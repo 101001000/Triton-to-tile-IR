@@ -84,8 +84,11 @@ namespace {
 //===----------------------------------------------------------------------===//
 
 class CudaTileToTritonTypeConverter : public TypeConverter {
+  Type rewriterF32;
+
 public:
-  explicit CudaTileToTritonTypeConverter(MLIRContext *context) {
+  explicit CudaTileToTritonTypeConverter(MLIRContext *context)
+      : rewriterF32(Float32Type::get(context)) {
     // Types that are already in Triton form (e.g. operands of ops whose
     // producers were converted first) pass through unchanged. Registered
     // first so it is consulted last.
@@ -101,11 +104,16 @@ public:
         return type;
       return std::nullopt;
     });
-    addConversion([](cuda_tile::TileType tileType) -> std::optional<Type> {
+    addConversion([this](cuda_tile::TileType tileType) -> std::optional<Type> {
       Type elementType = tileType.getElementType();
       Type tritonElementType = elementType;
       if (auto ptrType = dyn_cast<cuda_tile::PointerType>(elementType))
         tritonElementType = triton::PointerType::get(ptrType.getPointeeType());
+      // Triton IR has no tf32 storage type: a tf32 mmaf operand (from a
+      // tt.dot with InputPrecision::TF32) maps to f32; ConvertMmaF restores
+      // the precision hint on the dot.
+      if (isa<FloatTF32Type>(tritonElementType))
+        tritonElementType = rewriterF32;
       if (tileType.getShape().empty())
         return tritonElementType;
       return RankedTensorType::get(tileType.getShape(), tritonElementType);
@@ -298,6 +306,30 @@ struct ConvertReshape : public OpConversionPattern<cuda_tile::ReshapeOp> {
       // tensor (the splat step of `convert-triton-to-cuda-tile`).
       rewriter.replaceOpWithNewOp<triton::SplatOp>(op, newResultType,
                                                    adaptor.getSource());
+      return success();
+    }
+    if (cast<cuda_tile::TileType>(resultType).getShape().empty()) {
+      // Scalar result: the forward pass extracts a scalar from a 1-element
+      // tile this way. Triton has no scalar extract, so reshape to (1) and
+      // reduce — with a single element the combiner yields it unchanged.
+      auto srcTy = cast<RankedTensorType>(adaptor.getSource().getType());
+      auto flatTy = RankedTensorType::get({1}, srcTy.getElementType());
+      auto flat = tt::ReshapeOp::create(rewriter, op.getLoc(), flatTy,
+                                        adaptor.getSource());
+      auto red = triton::ReduceOp::create(rewriter, op.getLoc(),
+                                          ValueRange{flat}, 0);
+      OpBuilder::InsertionGuard guard(rewriter);
+      Block *block = rewriter.createBlock(&red.getRegion());
+      Type elemTy = srcTy.getElementType();
+      BlockArgument a0 = block->addArgument(elemTy, op.getLoc());
+      BlockArgument a1 = block->addArgument(elemTy, op.getLoc());
+      Value combined;
+      if (isa<FloatType>(elemTy))
+        combined = arith::AddFOp::create(rewriter, op.getLoc(), a0, a1);
+      else
+        combined = arith::AddIOp::create(rewriter, op.getLoc(), a0, a1);
+      triton::ReduceReturnOp::create(rewriter, op.getLoc(), combined);
+      rewriter.replaceOp(op, red.getResult()[0]);
       return success();
     }
     // General tensor->tensor reshape.
@@ -611,6 +643,36 @@ struct ConvertReduce : public OpConversionPattern<cuda_tile::ReduceOp> {
   }
 };
 
+// scan %x dim=N reverse=R (...) { combiner } ->
+// tt.scan %x axis=N reverse=R (...) { combiner }.
+// Same shape as ConvertReduce: the combiner block args are
+// signature-converted to element scalars and the body ops (including the
+// terminator, via ConvertYield) are converted by the driver afterwards.
+// The `identities` attribute is a forward-pass artifact and is dropped.
+struct ConvertScan : public OpConversionPattern<cuda_tile::ScanOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::ScanOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto newScan = triton::ScanOp::create(rewriter, op.getLoc(),
+                                          adaptor.getOperands(), op.getDim(),
+                                          op.getReverse());
+    Block *oldBody = &op.getRegion().front();
+    TypeConverter::SignatureConversion sigConversion(
+        oldBody->getNumArguments());
+    for (BlockArgument arg : oldBody->getArguments()) {
+      auto tileTy = cast<cuda_tile::TileType>(arg.getType());
+      sigConversion.addInputs(arg.getArgNumber(), tileTy.getElementType());
+    }
+    rewriter.applySignatureConversion(oldBody, sigConversion);
+    rewriter.inlineRegionBefore(op.getRegion(), newScan.getRegion(),
+                                newScan.getRegion().begin());
+    rewriter.replaceOp(op, newScan.getResults());
+    return success();
+  }
+};
+
 struct ConvertAddI : public OpConversionPattern<cuda_tile::AddIOp> {
   using OpConversionPattern::OpConversionPattern;
 
@@ -663,11 +725,30 @@ struct ConvertFToF : public OpConversionPattern<cuda_tile::FToFOp> {
   matchAndRewrite(cuda_tile::FToFOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     // Untyped operand (see ConvertReshape); the result type is original.
-    auto fromType = cast<cuda_tile::TileType>(op->getOperand(0).getType());
+    // The operand may already carry the converted tensor type when its
+    // producer was converted first (e.g. tf32->f32 casts emitted by
+    // ConvertMmaF), so read the element width from either type form.
+    Type fromTy = op->getOperand(0).getType();
+    auto fromTileTy = dyn_cast<cuda_tile::TileType>(fromTy);
+    unsigned fromWidth =
+        fromTileTy ? fromTileTy.getElementType().getIntOrFloatBitWidth()
+                   : cast<RankedTensorType>(fromTy)
+                         .getElementType()
+                         .getIntOrFloatBitWidth();
     auto toType = cast<cuda_tile::TileType>(op.getResult().getType());
-    unsigned fromWidth = fromType.getElementType().getIntOrFloatBitWidth();
     unsigned toWidth = toType.getElementType().getIntOrFloatBitWidth();
     Type newResultType = getTypeConverter()->convertType(op.getResult().getType());
+    // f32 <-> tf32 casts (the forward pass's round-to-tf32 idiom around a
+    // tf32 mma) have no Triton IR equivalent: tf32 has no storage type.
+    // The dot's InputPrecision::TF32 hint reproduces the operand rounding,
+    // so these become identities. (Skipping the result-side rounding is
+    // exact for the widening and only *improves* precision on the round.)
+    bool fromTF32 = fromTileTy && isa<FloatTF32Type>(fromTileTy.getElementType());
+    bool toTF32 = isa<FloatTF32Type>(toType.getElementType());
+    if (fromTF32 || toTF32) {
+      rewriter.replaceOp(op, adaptor.getFrom());
+      return success();
+    }
     if (toWidth > fromWidth)
       rewriter.replaceOpWithNewOp<arith::ExtFOp>(op, newResultType,
                                                  adaptor.getFrom());
@@ -846,6 +927,42 @@ struct ConvertCmpI : public OpConversionPattern<cuda_tile::CmpIOp> {
   }
 };
 
+struct ConvertCmpF : public OpConversionPattern<cuda_tile::CmpFOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  // Exact inverse of the forward pass's arith.cmpf -> cuda_tile.cmpf mapping.
+  static arith::CmpFPredicate
+  mapPredicate(cuda_tile::ComparisonPredicate pred,
+               cuda_tile::ComparisonOrdering ordering) {
+    bool unordered = ordering == cuda_tile::ComparisonOrdering::UNORDERED;
+    switch (pred) {
+    case cuda_tile::ComparisonPredicate::EQUAL:
+      return unordered ? arith::CmpFPredicate::UEQ : arith::CmpFPredicate::OEQ;
+    case cuda_tile::ComparisonPredicate::NOT_EQUAL:
+      return unordered ? arith::CmpFPredicate::UNE : arith::CmpFPredicate::ONE;
+    case cuda_tile::ComparisonPredicate::LESS_THAN:
+      return unordered ? arith::CmpFPredicate::ULT : arith::CmpFPredicate::OLT;
+    case cuda_tile::ComparisonPredicate::LESS_THAN_OR_EQUAL:
+      return unordered ? arith::CmpFPredicate::ULE : arith::CmpFPredicate::OLE;
+    case cuda_tile::ComparisonPredicate::GREATER_THAN:
+      return unordered ? arith::CmpFPredicate::UGT : arith::CmpFPredicate::OGT;
+    case cuda_tile::ComparisonPredicate::GREATER_THAN_OR_EQUAL:
+      return unordered ? arith::CmpFPredicate::UGE : arith::CmpFPredicate::OGE;
+    }
+    llvm_unreachable("unknown comparison predicate");
+  }
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::CmpFOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Type newResultType = getTypeConverter()->convertType(op.getResult().getType());
+    rewriter.replaceOpWithNewOp<arith::CmpFOp>(
+        op, mapPredicate(op.getComparisonPredicate(), op.getComparisonOrdering()),
+        adaptor.getLhs(), adaptor.getRhs());
+    return success();
+  }
+};
+
 struct ConvertAndI : public OpConversionPattern<cuda_tile::AndIOp> {
   using OpConversionPattern::OpConversionPattern;
 
@@ -913,6 +1030,12 @@ struct ConvertYield : public OpConversionPattern<cuda_tile::YieldOp> {
                                                           adaptor.getOperands());
       return success();
     }
+    if (isa<triton::ScanOp>(op->getParentOp())) {
+      // Terminator of a tt.scan combiner.
+      rewriter.replaceOpWithNewOp<triton::ScanReturnOp>(op,
+                                                        adaptor.getOperands());
+      return success();
+    }
     rewriter.replaceOpWithNewOp<scf::YieldOp>(op, adaptor.getOperands());
     return success();
   }
@@ -960,9 +1083,31 @@ struct ConvertMmaF : public OpConversionPattern<cuda_tile::MmaFOp> {
   LogicalResult
   matchAndRewrite(cuda_tile::MmaFOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    Type newResultType = getTypeConverter()->convertType(op.getResult().getType());
-    auto inputPrecision = triton::InputPrecisionAttr::get(
-        rewriter.getContext(), triton::InputPrecision::IEEE);
+    Type newResultType = getTypeConverter()->convertType(op->getResult(0).getType());
+    Location loc = op.getLoc();
+
+    // The forward pass lowers a tt.dot with f32 operands and
+    // InputPrecision::TF32 to a single mmaf whose operands are converted to
+    // tf32 (the acc stays f32). Invert: upcast the tf32 operands back to f32
+    // (exact) and emit tt.dot with TF32 input precision, which rounds them
+    // to tf32 again — identical math. mmafs with native f16/bf16/f32
+    // operands keep IEEE precision.
+    Value lhs = adaptor.getLhs();
+    Value rhs = adaptor.getRhs();
+    triton::InputPrecision inputPrecision = triton::InputPrecision::IEEE;
+    // Untyped operand access + dyn_cast: the typed accessors assert when a
+    // producer was already converted and the operand now carries a Triton
+    // tensor type. A tf32 mmaf operand (from a tt.dot with
+    // InputPrecision::TF32; the type converter maps tf32 tiles to f32
+    // tensors) restores the precision hint on the dot — the backend rounds
+    // the f32 operands to tf32 for the MMA, matching the original math.
+    auto lhsSrcTileTy =
+        dyn_cast<cuda_tile::TileType>(op->getOperand(0).getType());
+    if (lhsSrcTileTy &&
+        isa<FloatTF32Type>(lhsSrcTileTy.getElementType()))
+      inputPrecision = triton::InputPrecision::TF32;
+    auto inputPrecisionAttr =
+        triton::InputPrecisionAttr::get(rewriter.getContext(), inputPrecision);
 
     // Triton's dot lowering pads the K dim to the MMA requirement (16) by
     // *replicating* the K operand lanes cyclically instead of zero-filling,
@@ -972,24 +1117,20 @@ struct ConvertMmaF : public OpConversionPattern<cuda_tile::MmaFOp> {
     // result back by K/16. Only exact for power-of-two K, which is all the
     // cuTile kernels generate (TILE_N is always a power of two).
     auto lhsTileTy =
-        dyn_cast<cuda_tile::TileType>(op.getLhs().getType());
+        dyn_cast<cuda_tile::TileType>(op->getOperand(0).getType());
     int64_t kDim = lhsTileTy ? lhsTileTy.getShape()[1] : 0;
-    Location loc = op.getLoc();
 
     bool needsScale = lhsTileTy && kDim > 0 && kDim < 16 &&
                       (kDim & (kDim - 1)) == 0;
     if (!needsScale) {
-      rewriter.replaceOpWithNewOp<triton::DotOp>(op, newResultType,
-                                                 adaptor.getLhs(),
-                                                 adaptor.getRhs(),
+      rewriter.replaceOpWithNewOp<triton::DotOp>(op, newResultType, lhs, rhs,
                                                  adaptor.getAcc(),
-                                                 inputPrecision);
+                                                 inputPrecisionAttr);
       return success();
     }
 
-    auto dot = triton::DotOp::create(rewriter, loc, newResultType,
-                                     adaptor.getLhs(), adaptor.getRhs(),
-                                     adaptor.getAcc(), inputPrecision);
+    auto dot = triton::DotOp::create(rewriter, loc, newResultType, lhs, rhs,
+                                     adaptor.getAcc(), inputPrecisionAttr);
     double scale = (double)kDim / 16.0;
     auto scaleAttr = rewriter.getFloatAttr(rewriter.getF32Type(), scale);
     auto scaleSplat = tt::SplatOp::create(
@@ -1701,6 +1842,19 @@ struct ConvertLog2 : public OpConversionPattern<cuda_tile::Log2Op> {
   }
 };
 
+struct ConvertAbsF : public OpConversionPattern<cuda_tile::AbsFOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::AbsFOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Type newResultType = getTypeConverter()->convertType(op.getResult().getType());
+    rewriter.replaceOpWithNewOp<math::AbsFOp>(op, newResultType,
+                                              adaptor.getSource());
+    return success();
+  }
+};
+
 // POC: `assume` carries information (divisibility, bounds) that has no home
 // in the reverse translation yet, so it is dropped.
 struct ConvertAssume : public OpConversionPattern<cuda_tile::AssumeOp> {
@@ -1978,6 +2132,9 @@ struct ConvertCudaTileToTriton
         ConvertMaxF,
         ConvertGetNumTileBlocks,
         ConvertReduce,
+        ConvertScan,
+        ConvertCmpF,
+        ConvertAbsF,
         ConvertAddI,
         ConvertMulI,
         ConvertSubI,
