@@ -601,6 +601,11 @@ struct ConvertReduce : public OpConversionPattern<cuda_tile::ReduceOp> {
     rewriter.applySignatureConversion(oldBody, sigConversion);
     rewriter.inlineRegionBefore(op.getRegion(), newReduce.getRegion(),
                                 newReduce.getRegion().begin());
+    // The op was created with an implicit default block; erase it so the
+    // region keeps exactly the inlined combiner block.
+    Block *extra = &newReduce.getRegion().back();
+    if (newReduce.getRegion().getBlocks().size() > 1)
+      rewriter.eraseBlock(extra);
     rewriter.replaceOp(op, newReduce.getResults());
     return success();
   }
@@ -958,15 +963,46 @@ struct ConvertMmaF : public OpConversionPattern<cuda_tile::MmaFOp> {
     Type newResultType = getTypeConverter()->convertType(op.getResult().getType());
     auto inputPrecision = triton::InputPrecisionAttr::get(
         rewriter.getContext(), triton::InputPrecision::IEEE);
-    rewriter.replaceOpWithNewOp<triton::DotOp>(op, newResultType,
-                                               adaptor.getLhs(),
-                                               adaptor.getRhs(),
-                                               adaptor.getAcc(), inputPrecision);
+
+    // Triton's dot lowering pads the K dim to the MMA requirement (16) by
+    // *replicating* the K operand lanes cyclically instead of zero-filling,
+    // which scales the result by 16/K for K < 16 (verified numerically:
+    // a K=1 dot returns 16x and a K=8 dot 2x the correct result on sm_120).
+    // The cuTile mmaf these kernels use has no such issue, so scale the dot
+    // result back by K/16. Only exact for power-of-two K, which is all the
+    // cuTile kernels generate (TILE_N is always a power of two).
+    auto lhsTileTy =
+        dyn_cast<cuda_tile::TileType>(op.getLhs().getType());
+    int64_t kDim = lhsTileTy ? lhsTileTy.getShape()[1] : 0;
+    Location loc = op.getLoc();
+
+    bool needsScale = lhsTileTy && kDim > 0 && kDim < 16 &&
+                      (kDim & (kDim - 1)) == 0;
+    if (!needsScale) {
+      rewriter.replaceOpWithNewOp<triton::DotOp>(op, newResultType,
+                                                 adaptor.getLhs(),
+                                                 adaptor.getRhs(),
+                                                 adaptor.getAcc(),
+                                                 inputPrecision);
+      return success();
+    }
+
+    auto dot = triton::DotOp::create(rewriter, loc, newResultType,
+                                     adaptor.getLhs(), adaptor.getRhs(),
+                                     adaptor.getAcc(), inputPrecision);
+    double scale = (double)kDim / 16.0;
+    auto scaleAttr = rewriter.getFloatAttr(rewriter.getF32Type(), scale);
+    auto scaleSplat = tt::SplatOp::create(
+        rewriter, loc, cast<RankedTensorType>(newResultType),
+        arith::ConstantOp::create(rewriter, loc, rewriter.getF32Type(),
+                                  scaleAttr));
+    rewriter.replaceOpWithNewOp<arith::MulFOp>(op, newResultType, dot,
+                                               scaleSplat);
     return success();
   }
 };
 
-//===--- Descriptor views ---===//
+//===--- Descriptor views ---===//===--- Descriptor views ---===//===--- Descriptor views ---===//===--- Descriptor views ---===//===--- Descriptor views ---===//
 
 // The view-defining ops are rewritten into `unrealized_conversion_cast`
 // markers that preserve the chain: the driver's dominance-ordered walk
@@ -1603,6 +1639,68 @@ struct ConvertGetIndexSpaceShape
 };
 
 
+//===--- Region control flow (if/else) and layout ops ---===//
+
+// if/else with results: the regions are spliced as-is; the `yield`
+// terminators inside become scf.yield via the parent-aware ConvertYield,
+// and their body ops are converted by the driver like any other region.
+struct ConvertIf : public OpConversionPattern<cuda_tile::IfOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::IfOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (isa<cuda_tile::TokenType>(op.getResult(0).getType()) &&
+        op->getNumResults() == 1)
+      return op.emitOpError("POC: token-only if results are not supported");
+    SmallVector<Type> resultTypes;
+    if (failed(getTypeConverter()->convertTypes(op->getResultTypes(),
+                                                resultTypes)))
+      return failure();
+    auto newIf = scf::IfOp::create(rewriter, op.getLoc(), resultTypes,
+                                   adaptor.getCondition(),
+                                   /*hasElse=*/
+                                   op->getNumRegions() > 1);
+    for (auto [oldRegion, newRegion] :
+         llvm::zip(op->getRegions(), newIf->getRegions())) {
+      // scf.if pre-creates its region blocks (with the implicit terminator);
+      // erase the placeholder before splicing the original block in.
+      rewriter.eraseBlock(&newRegion.front());
+      rewriter.inlineRegionBefore(oldRegion, newRegion, newRegion.end());
+    }
+    rewriter.replaceOp(op, newIf.getResults());
+    return success();
+  }
+};
+
+struct ConvertPermute : public OpConversionPattern<cuda_tile::PermuteOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::PermuteOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Type newResultType = getTypeConverter()->convertType(op.getResult().getType());
+    // Same semantics: result dim j = source dim permutation[j].
+    rewriter.replaceOpWithNewOp<triton::TransOp>(
+        op, newResultType, adaptor.getSource(),
+        rewriter.getDenseI32ArrayAttr(op.getPermutation()));
+    return success();
+  }
+};
+
+struct ConvertLog2 : public OpConversionPattern<cuda_tile::Log2Op> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::Log2Op op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Type newResultType = getTypeConverter()->convertType(op.getResult().getType());
+    rewriter.replaceOpWithNewOp<math::Log2Op>(op, newResultType,
+                                              adaptor.getSource());
+    return success();
+  }
+};
+
 // POC: `assume` carries information (divisibility, bounds) that has no home
 // in the reverse translation yet, so it is dropped.
 struct ConvertAssume : public OpConversionPattern<cuda_tile::AssumeOp> {
@@ -1835,6 +1933,16 @@ struct ConvertCudaTileToTriton
       }
     }
 
+    for (triton::FuncOp func : funcs)
+      if (getenv("DUMP_PRECONVERT"))
+        llvm::errs() << "=== POST-TOKEN-PASS ===\n" << func << "\n";
+
+    if (getenv("DUMP_PRECONVERT")) {
+      llvm::errs() << "=== PRE-CONVERT (pre-token-pass) ===\n";
+      for (triton::FuncOp func : funcs)
+        llvm::errs() << func << "\n";
+    }
+
     // 4. Convert the cloned bodies from cuda_tile ops to Triton ops.
     ConversionTarget target(*context);
     target.addLegalDialect<triton::TritonDialect, arith::ArithDialect,
@@ -1884,6 +1992,9 @@ struct ConvertCudaTileToTriton
         ConvertExtI,
         ConvertFToF,
         ConvertGetTileBlockId,
+        ConvertIf,
+        ConvertPermute,
+        ConvertLog2,
         ConvertForOp,
         ConvertContinue,
         ConvertYield,
@@ -1948,8 +2059,11 @@ private:
          llvm::zip(entry.getBody().getArguments(), argTypes))
       mapping.map(oldArg, body.addArgument(newType, loc));
 
-    for (Operation &op : entry.getBody().front().without_terminator())
+    for (Operation &op : entry.getBody().front().without_terminator()) {
+      if (getenv("DUMP_PRECONVERT"))
+        llvm::errs() << "CLONE: " << op.getName() << "\n";
       builder.clone(op, mapping);
+    }
     triton::ReturnOp::create(builder, loc);
     return func;
   }
