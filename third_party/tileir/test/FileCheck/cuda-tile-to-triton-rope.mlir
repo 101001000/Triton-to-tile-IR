@@ -175,14 +175,18 @@ cuda_tile.module @kernels {
 // CHECK: arith.subf {{.*}}, {{.*}} : tensor<16x32xf16>
 // CHECK: math.fma {{.*}} : tensor<16x32xf16>
 // CHECK: math.fma {{.*}} : tensor<16x32xf16>
-// Stores reshape back 16x32 -> 1x16x1x32.
-// CHECK: %[[S0:.*]] = tt.reshape {{.*}} : tensor<16x32xf16> -> tensor<1x16x1x32xf16>
-// CHECK: tt.descriptor_store %[[DESCQ]][%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}], %[[S0]] : !tt.tensordesc<1x16x1x32xf16>, tensor<1x16x1x32xf16>
-// CHECK: %[[S1:.*]] = tt.reshape {{.*}} : tensor<16x32xf16> -> tensor<1x16x1x32xf16>
+// Stores expand back 16x32 -> 1x16x1x32 (unit dims inserted -> expand_dims).
+// CHECK: %[[S0:.*]] = tt.expand_dims {{.*}} {axis = 0 : i32} : tensor<16x32xf16> -> tensor<1x16x32xf16>
+// CHECK: %[[S0B:.*]] = tt.expand_dims %[[S0]] {axis = 2 : i32} : tensor<1x16x32xf16> -> tensor<1x16x1x32xf16>
+// CHECK: tt.descriptor_store %[[DESCQ]][%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}], %[[S0B]] : !tt.tensordesc<1x16x1x32xf16>, tensor<1x16x1x32xf16>
+// CHECK: %[[S1A:.*]] = tt.expand_dims {{.*}} {axis = 0 : i32} : tensor<16x32xf16> -> tensor<1x16x32xf16>
+// CHECK: %[[S1:.*]] = tt.expand_dims %[[S1A]] {axis = 2 : i32} : tensor<1x16x32xf16> -> tensor<1x16x1x32xf16>
 // CHECK: tt.descriptor_store %[[DESCQ]][%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}], %[[S1]] : !tt.tensordesc<1x16x1x32xf16>, tensor<1x16x1x32xf16>
-// CHECK: %[[S2:.*]] = tt.reshape {{.*}} : tensor<16x32xf16> -> tensor<1x16x1x32xf16>
+// CHECK: %[[S2A:.*]] = tt.expand_dims {{.*}} {axis = 0 : i32} : tensor<16x32xf16> -> tensor<1x16x32xf16>
+// CHECK: %[[S2:.*]] = tt.expand_dims %[[S2A]] {axis = 2 : i32} : tensor<1x16x32xf16> -> tensor<1x16x1x32xf16>
 // CHECK: tt.descriptor_store %[[DESCK]][%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}], %[[S2]] : !tt.tensordesc<1x16x1x32xf16>, tensor<1x16x1x32xf16>
-// CHECK: %[[S3:.*]] = tt.reshape {{.*}} : tensor<16x32xf16> -> tensor<1x16x1x32xf16>
+// CHECK: %[[S3A:.*]] = tt.expand_dims {{.*}} {axis = 0 : i32} : tensor<16x32xf16> -> tensor<1x16x32xf16>
+// CHECK: %[[S3:.*]] = tt.expand_dims %[[S3A]] {axis = 2 : i32} : tensor<1x16x32xf16> -> tensor<1x16x1x32xf16>
 // CHECK: tt.descriptor_store %[[DESCK]][%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}], %[[S3]] : !tt.tensordesc<1x16x1x32xf16>, tensor<1x16x1x32xf16>
 // CHECK: tt.return
 // CHECK-NOT: cuda_tile

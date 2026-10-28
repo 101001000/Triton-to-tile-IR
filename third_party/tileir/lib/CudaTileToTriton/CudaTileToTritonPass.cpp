@@ -288,6 +288,22 @@ struct ConvertConstant : public OpConversionPattern<cuda_tile::ConstantOp> {
 // A rank-0 -> rank-1 reshape is the scalar-to-tensor step of the splat that
 // `convert-triton-to-cuda-tile` emits for `tt.splat`; any other reshape is a
 // general shape change and becomes `tt.reshape`.
+// True when `res` is `src` with any number of unit dimensions inserted
+// anywhere (source dims kept in order). E.g. [128,8] -> [1,1,128,8].
+static bool isUnitDimInsertion(const SmallVectorImpl<int64_t> &src,
+                               const SmallVectorImpl<int64_t> &res) {
+  if (res.size() <= src.size())
+    return false;
+  size_t si = 0;
+  for (int64_t d : res) {
+    if (si < src.size() && src[si] == d)
+      ++si;
+    else if (d != 1)
+      return false;
+  }
+  return si == src.size();
+}
+
 struct ConvertReshape : public OpConversionPattern<cuda_tile::ReshapeOp> {
   using OpConversionPattern::OpConversionPattern;
 
@@ -333,6 +349,41 @@ struct ConvertReshape : public OpConversionPattern<cuda_tile::ReshapeOp> {
       return success();
     }
     // General tensor->tensor reshape.
+    // A reshape that only inserts unit dimensions (in order) is the inverse
+    // of tt.expand_dims — the forward pass lowers both expand_dims and
+    // reshape to cuda_tile.reshape, losing the distinction. Emitting
+    // expand_dims here matters: layout-optimization passes fold reshape
+    // results into their consumers by dropping the op, which leaves stores
+    // type-inconsistent (observed on the Intel backend: a 128x8 -> 1x1x128x8
+    // reshape feeding a store made the store's value/ptr types disagree),
+    // while expand_dims is handled as a first-class layout op.
+    auto srcShape = srcType.getShape();
+    auto resShape = cast<cuda_tile::TileType>(resultType).getShape();
+    SmallVector<int64_t> srcVec(srcShape.begin(), srcShape.end());
+    SmallVector<int64_t> resVec(resShape.begin(), resShape.end());
+    if (isUnitDimInsertion(srcVec, resVec)) {
+      Value cur = adaptor.getSource();
+      // Walk the result shape; whenever the next result dim is not the next
+      // source dim it must be an inserted unit -> expand_dims at that
+      // position (source dims are consumed in order, so expanding at the
+      // current output position is always correct).
+      size_t srcIdx = 0;
+      for (int64_t outDim = 0; outDim < (int64_t)resVec.size(); ++outDim) {
+        if (srcIdx < srcVec.size() && srcVec[srcIdx] == resVec[outDim]) {
+          ++srcIdx;
+          continue;
+        }
+        auto curTy = cast<RankedTensorType>(cur.getType());
+        auto interTy = RankedTensorType::get(
+            SmallVector<int64_t>(resVec.begin(), resVec.begin() + outDim + 1),
+            curTy.getElementType());
+        cur = tt::ExpandDimsOp::create(rewriter, op.getLoc(), cur,
+                                       rewriter.getI32IntegerAttr(outDim));
+        (void)interTy;
+      }
+      rewriter.replaceOp(op, cur);
+      return success();
+    }
     rewriter.replaceOpWithNewOp<triton::ReshapeOp>(op, newResultType,
                                                    adaptor.getSource());
     return success();

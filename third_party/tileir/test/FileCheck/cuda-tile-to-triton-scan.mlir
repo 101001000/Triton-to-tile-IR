@@ -130,3 +130,43 @@ module {
 // CHECK: arith.cmpf olt, %[[CA]], %[[CB]] : tensor<64xf32>
 // CHECK: arith.select
 // CHECK: tt.store
+
+// -----
+
+// A reshape that only inserts unit dims must become expand_dims (chained),
+// NOT tt.reshape: layout-optimization passes fold reshape results into
+// consumers by dropping the op, which leaves downstream stores with
+// mismatched value/ptr types.
+// CHECK-LABEL: tt.func public @unit_insert_reshape
+module {
+  cuda_tile.module @cuda_tile_module {
+    entry @unit_insert_reshape(%arg0: tile<ptr<f32>>, %arg1: tile<ptr<f32>>) {
+      %assume_a = assume div_by<16>, %arg0 : tile<ptr<f32>>
+      %assume_o = assume div_by<16>, %arg1 : tile<ptr<f32>>
+      // Load side: scalar ptr -> 128x8 via materialize + broadcast + offset.
+      %ra = reshape %assume_a : tile<ptr<f32>> -> tile<1x1xptr<f32>>
+      %ba = broadcast %ra : tile<1x1xptr<f32>> -> tile<128x8xptr<f32>>
+      %i0 = iota : tile<128xi32>
+      %i0r = reshape %i0 : tile<128xi32> -> tile<128x1xi32>
+      %i0b = broadcast %i0r : tile<128x1xi32> -> tile<128x8xi32>
+      %pa = offset %ba, %i0b : tile<128x8xptr<f32>>, tile<128x8xi32> -> tile<128x8xptr<f32>>
+      %va, %ta = load_ptr_tko weak %pa : tile<128x8xptr<f32>> -> tile<128x8xf32>, token
+      // 128x8 -> 1x1x128x8: unit dims inserted at the front -> expand_dims.
+      %v128 = reshape %va : tile<128x8xf32> -> tile<1x1x128x8xf32>
+      // Store side: index math in 1x1x128x8 like the recurrent kernel.
+      %ro = reshape %assume_o : tile<ptr<f32>> -> tile<1x1x1x1xptr<f32>>
+      %bo = broadcast %ro : tile<1x1x1x1xptr<f32>> -> tile<1x1x128x8xptr<f32>>
+      %i1 = iota : tile<8xi32>
+      %r1 = reshape %i1 : tile<8xi32> -> tile<1x1x1x8xi32>
+      %b1 = broadcast %r1 : tile<1x1x1x8xi32> -> tile<1x1x128x8xi32>
+      %po = offset %bo, %b1 : tile<1x1x128x8xptr<f32>>, tile<1x1x128x8xi32> -> tile<1x1x128x8xptr<f32>>
+      %to = store_ptr_tko weak %po, %v128 : tile<1x1x128x8xptr<f32>>, tile<1x1x128x8xf32> -> token
+      return
+    }
+  }
+}
+
+// CHECK: %[[V8:.*]] = tt.load
+// CHECK: %[[E1:.*]] = tt.expand_dims %[[V8]] {axis = 0 : i32} : tensor<128x8xf32> -> tensor<1x128x8xf32>
+// CHECK: %[[E2:.*]] = tt.expand_dims %[[E1]] {axis = 1 : i32} : tensor<1x128x8xf32> -> tensor<1x1x128x8xf32>
+// CHECK: tt.store %{{.*}}, %[[E2]]
