@@ -1906,6 +1906,19 @@ struct ConvertAbsF : public OpConversionPattern<cuda_tile::AbsFOp> {
   }
 };
 
+struct ConvertTanH : public OpConversionPattern<cuda_tile::TanHOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::TanHOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Type newResultType = getTypeConverter()->convertType(op.getResult().getType());
+    rewriter.replaceOpWithNewOp<math::TanhOp>(op, newResultType,
+                                              adaptor.getSource());
+    return success();
+  }
+};
+
 // POC: `assume` carries information (divisibility, bounds) that has no home
 // in the reverse translation yet, so it is dropped.
 struct ConvertAssume : public OpConversionPattern<cuda_tile::AssumeOp> {
@@ -2186,6 +2199,7 @@ struct ConvertCudaTileToTriton
         ConvertScan,
         ConvertCmpF,
         ConvertAbsF,
+        ConvertTanH,
         ConvertAddI,
         ConvertMulI,
         ConvertSubI,
