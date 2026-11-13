@@ -1028,8 +1028,21 @@ struct ConvertAndI : public OpConversionPattern<cuda_tile::AndIOp> {
   }
 };
 
-struct ConvertXOrI : public OpConversionPattern<cuda_tile::XOrIOp> {
+struct ConvertOrI : public OpConversionPattern<cuda_tile::OrIOp> {
   using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::OrIOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Type newResultType = getTypeConverter()->convertType(op.getResult().getType());
+    rewriter.replaceOpWithNewOp<arith::OrIOp>(op, newResultType,
+                                              adaptor.getLhs(),
+                                              adaptor.getRhs());
+    return success();
+  }
+};
+
+struct ConvertXOrI : public OpConversionPattern<cuda_tile::XOrIOp> {  using OpConversionPattern::OpConversionPattern;
 
   LogicalResult
   matchAndRewrite(cuda_tile::XOrIOp op, OpAdaptor adaptor,
@@ -2303,6 +2316,7 @@ struct ConvertCudaTileToTriton
         ConvertCmpI,
         ConvertAndI,
         ConvertXOrI,
+        ConvertOrI,
         ConvertSelect,
         ConvertExtI,
         ConvertFToF,

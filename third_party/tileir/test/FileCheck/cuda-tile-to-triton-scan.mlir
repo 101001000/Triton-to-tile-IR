@@ -258,3 +258,32 @@ module {
 // CHECK: %[[IDXV:.*]] = tt.broadcast %{{.*}} : tensor<1x1xi32> -> tensor<8x1xi32>
 // CHECK: tt.gather %[[SRC]][%[[IDXV]]] {axis = 1 : i32} : (tensor<8x8xf32>, tensor<8x1xi32>) -> tensor<8x1xf32>
 // CHECK: tt.store
+
+// -----
+
+// CHECK-LABEL: tt.func public @ori_tile
+module {
+  cuda_tile.module @cuda_tile_module {
+    entry @ori_tile(%arg0: tile<ptr<i32>>, %arg1: tile<ptr<i32>>) {
+      %assume_a = assume div_by<16>, %arg0 : tile<ptr<i32>>
+      %assume_o = assume div_by<16>, %arg1 : tile<ptr<i32>>
+      %iota = iota : tile<64xi32>
+      %ra = reshape %assume_a : tile<ptr<i32>> -> tile<1xptr<i32>>
+      %ba = broadcast %ra : tile<1xptr<i32>> -> tile<64xptr<i32>>
+      %ro = reshape %assume_o : tile<ptr<i32>> -> tile<1xptr<i32>>
+      %bo = broadcast %ro : tile<1xptr<i32>> -> tile<64xptr<i32>>
+      %pa = offset %ba, %iota : tile<64xptr<i32>>, tile<64xi32> -> tile<64xptr<i32>>
+      %po = offset %bo, %iota : tile<64xptr<i32>>, tile<64xi32> -> tile<64xptr<i32>>
+      %va, %ta = load_ptr_tko weak %pa : tile<64xptr<i32>> -> tile<64xi32>, token
+      %vb, %tb = load_ptr_tko weak %po : tile<64xptr<i32>> -> tile<64xi32>, token
+      %o = ori %va, %vb : tile<64xi32>
+      %to = store_ptr_tko weak %po, %o : tile<64xptr<i32>>, tile<64xi32> -> token
+      return
+    }
+  }
+}
+
+// CHECK: %[[A:.*]] = tt.load
+// CHECK: %[[B:.*]] = tt.load
+// CHECK: arith.ori %[[A]], %[[B]] : tensor<64xi32>
+// CHECK: tt.store
