@@ -1042,6 +1042,41 @@ struct ConvertOrI : public OpConversionPattern<cuda_tile::OrIOp> {
   }
 };
 
+struct ConvertShRI : public OpConversionPattern<cuda_tile::ShRIOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::ShRIOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    // The forward pass maps arith.shrsi (Signed) and arith.shrui (Unsigned)
+    // to the same cuda_tile.shri; the signedness attribute picks the inverse.
+    Type newResultType = getTypeConverter()->convertType(op.getResult().getType());
+    if (op.getSignedness() == cuda_tile::Signedness::Signed)
+      rewriter.replaceOpWithNewOp<arith::ShRSIOp>(op, newResultType,
+                                                  adaptor.getLhs(),
+                                                  adaptor.getRhs());
+    else
+      rewriter.replaceOpWithNewOp<arith::ShRUIOp>(op, newResultType,
+                                                  adaptor.getLhs(),
+                                                  adaptor.getRhs());
+    return success();
+  }
+};
+
+struct ConvertShLI : public OpConversionPattern<cuda_tile::ShLIOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::ShLIOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Type newResultType = getTypeConverter()->convertType(op.getResult().getType());
+    rewriter.replaceOpWithNewOp<arith::ShLIOp>(op, newResultType,
+                                               adaptor.getLhs(),
+                                               adaptor.getRhs());
+    return success();
+  }
+};
+
 struct ConvertXOrI : public OpConversionPattern<cuda_tile::XOrIOp> {  using OpConversionPattern::OpConversionPattern;
 
   LogicalResult
@@ -2316,6 +2351,8 @@ struct ConvertCudaTileToTriton
         ConvertCmpI,
         ConvertAndI,
         ConvertXOrI,
+        ConvertShRI,
+        ConvertShLI,
         ConvertOrI,
         ConvertSelect,
         ConvertExtI,
