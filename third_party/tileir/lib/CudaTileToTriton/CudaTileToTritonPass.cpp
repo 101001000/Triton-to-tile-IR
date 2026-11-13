@@ -2013,6 +2013,40 @@ static bool tmaFits(cuda_tile::TileType tileTy, int64_t maxTmaTileBytes) {
   return bytes >= kMinTmaTileBytes && bytes <= maxTmaTileBytes;
 }
 
+// TMA layout constraints beyond plain tile size: the tile must fit inside
+// the tensor (group-gemm descriptor tables read a 1x8 tile from a ?x5xi64
+// view) and every row pitch must be a 16-byte multiple (a 5-wide i64 table
+// has a 40B pitch). Violating views lower to plain pointer accesses: their
+// tensormap would be invalid, and the shared-memory tensormap construction
+// additionally relies on a 128-byte alignment of the dynamic shared window
+// that stock Triton does not guarantee.
+static bool tmaLayoutValid(UnrealizedConversionCastOp tviewCast,
+                           cuda_tile::TileType tileTy) {
+  auto tensorViewTy =
+      cast<cuda_tile::TensorViewType>(tviewCast.getResult(0).getType());
+  Type elemType = tensorViewTy.getElementType();
+  if (!isa<IntegerType, FloatType>(elemType))
+    return true;
+  int64_t elemBytes = elemType.getIntOrFloatBitWidth() / 8;
+  ArrayRef<int64_t> shape = tensorViewTy.getShape();
+  ArrayRef<int64_t> strides = tensorViewTy.getStrides();
+  ArrayRef<int64_t> tile = tileTy.getShape();
+  for (unsigned i = 0; i < shape.size(); ++i) {
+    if (shape[i] != cuda_tile::TensorViewType::kDynamic &&
+        tile[i] > shape[i])
+      return false;
+    if (i + 1 < strides.size() &&
+        strides[i] != cuda_tile::TensorViewType::kDynamic &&
+        (strides[i] * elemBytes) % 16 != 0)
+      return false;
+  }
+  if (!strides.empty() &&
+      strides.back() != cuda_tile::TensorViewType::kDynamic &&
+      strides.back() != 1)
+    return false;
+  return true;
+}
+
 struct ConvertLoadViewTko
     : public OpConversionPattern<cuda_tile::LoadViewTkoOp> {
   // Cache of already-created descriptors, keyed by the tensor-view marker.
@@ -2039,9 +2073,19 @@ struct ConvertLoadViewTko
       return op.emitOpError("POC: load_view_tko is only supported on "
                             "partition views");
     auto tvc = resolveTensorViewCast(adaptor.getView(), op);
-    if (succeeded(static_cast<LogicalResult>(tvc)) &&
-        basePointerFromIntToPtr(*tvc))
-      usePlain = true;
+    if (succeeded(static_cast<LogicalResult>(tvc))) {
+      cuda_tile::TileType tileTy;
+      if (auto tileShape = pviewTy.getTileShape()) {
+        SmallVector<int64_t> dims(tileShape.asArrayRef());
+        tileTy = cuda_tile::TileType::get(
+            dims,
+            cast<cuda_tile::TensorViewType>(tvc->getResult(0).getType())
+                .getElementType());
+      }
+      if (tileTy && (basePointerFromIntToPtr(*tvc) ||
+                     !tmaLayoutValid(*tvc, tileTy)))
+        usePlain = true;
+    }
     // Huge tiles do not fit in shared memory for TMA staging; sub-16-byte
     // tiles are below the TMA minimum transfer size (invalid tensormap);
     // non-zero padding has no descriptor equivalent (plain 'other').
@@ -2147,9 +2191,19 @@ struct ConvertStoreViewTko
       return op.emitOpError("POC: store_view_tko is only supported on "
                             "partition views");
     auto tvc = resolveTensorViewCast(adaptor.getView(), op);
-    if (succeeded(static_cast<LogicalResult>(tvc)) &&
-        basePointerFromIntToPtr(*tvc))
-      usePlain = true;
+    if (succeeded(static_cast<LogicalResult>(tvc))) {
+      cuda_tile::TileType tileTy;
+      if (auto tileShape = pviewTy.getTileShape()) {
+        SmallVector<int64_t> dims(tileShape.asArrayRef());
+        tileTy = cuda_tile::TileType::get(
+            dims,
+            cast<cuda_tile::TensorViewType>(tvc->getResult(0).getType())
+                .getElementType());
+      }
+      if (tileTy && (basePointerFromIntToPtr(*tvc) ||
+                     !tmaLayoutValid(*tvc, tileTy)))
+        usePlain = true;
+    }
     if (auto tileTy = dyn_cast<cuda_tile::TileType>(op.getTile().getType()))
       if (autoPlainLoads && !tmaFits(tileTy, maxTmaTileBytes))
         usePlain = true;
