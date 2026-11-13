@@ -160,6 +160,25 @@ struct DropLoadTokenInput : public OpRewritePattern<cuda_tile::LoadPtrTkoOp> {
   }
 };
 
+struct DropAtomicRmwTokenInput
+    : public OpRewritePattern<cuda_tile::AtomicRMWTkoOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::AtomicRMWTkoOp op,
+                  PatternRewriter &rewriter) const override {
+    if (!op.getToken())
+      return failure();
+    auto newOp = cuda_tile::AtomicRMWTkoOp::create(
+        rewriter, op.getLoc(), op.getResult().getType(),
+        op.getResultToken().getType(), op.getMemoryOrderingSemanticsAttr(),
+        op.getMemoryScopeAttr(), op.getPointers(), op.getModeAttr(),
+        op.getArg(), op.getMask(), /*token=*/nullptr);
+    rewriter.replaceOp(op, newOp);
+    return success();
+  }
+};
+
 struct DropStoreTokenInput
     : public OpRewritePattern<cuda_tile::StorePtrTkoOp> {
   using OpRewritePattern::OpRewritePattern;
@@ -451,6 +470,91 @@ struct ConvertLoadPtrTko : public OpConversionPattern<cuda_tile::LoadPtrTkoOp> {
         padding, Attribute(), /*isVolatile=*/false);
     // Replace the value result with the tt.load result and drop the token.
     rewriter.replaceOpWithMultiple(op, {{newLoad.getResult()}, {}});
+    return success();
+  }
+};
+
+// Reverse of `convertAtomicModeToCudaTile` in the forward pass.
+static triton::RMWOp
+convertAtomicRmwModeToTriton(cuda_tile::AtomicRMWMode mode) {
+  switch (mode) {
+  case cuda_tile::AtomicRMWMode::AND:
+    return triton::RMWOp::AND;
+  case cuda_tile::AtomicRMWMode::OR:
+    return triton::RMWOp::OR;
+  case cuda_tile::AtomicRMWMode::XOR:
+    return triton::RMWOp::XOR;
+  case cuda_tile::AtomicRMWMode::ADD:
+    return triton::RMWOp::ADD;
+  case cuda_tile::AtomicRMWMode::ADDF:
+    return triton::RMWOp::FADD;
+  case cuda_tile::AtomicRMWMode::MAX:
+    return triton::RMWOp::MAX;
+  case cuda_tile::AtomicRMWMode::MIN:
+    return triton::RMWOp::MIN;
+  case cuda_tile::AtomicRMWMode::UMAX:
+    return triton::RMWOp::UMAX;
+  case cuda_tile::AtomicRMWMode::UMIN:
+    return triton::RMWOp::UMIN;
+  case cuda_tile::AtomicRMWMode::XCHG:
+    return triton::RMWOp::XCHG;
+  }
+  llvm_unreachable("unknown cuda_tile atomic RMW mode");
+}
+
+// Reverse of `convertMemorySemToCudaTile` in the forward pass.
+static triton::MemSemantic
+convertAtomicRmwSemToTriton(cuda_tile::MemoryOrderingSemantics sem) {
+  switch (sem) {
+  case cuda_tile::MemoryOrderingSemantics::WEAK:
+  case cuda_tile::MemoryOrderingSemantics::RELAXED:
+    return triton::MemSemantic::RELAXED;
+  case cuda_tile::MemoryOrderingSemantics::ACQUIRE:
+    return triton::MemSemantic::ACQUIRE;
+  case cuda_tile::MemoryOrderingSemantics::RELEASE:
+    return triton::MemSemantic::RELEASE;
+  case cuda_tile::MemoryOrderingSemantics::ACQ_REL:
+    return triton::MemSemantic::ACQUIRE_RELEASE;
+  }
+  llvm_unreachable("unknown cuda_tile memory ordering semantics");
+}
+
+// Reverse of `convertMemoryScopeToCudaTile` in the forward pass.
+static triton::MemSyncScope
+convertAtomicRmwScopeToTriton(cuda_tile::MemoryScope scope) {
+  switch (scope) {
+  case cuda_tile::MemoryScope::DEVICE:
+    return triton::MemSyncScope::GPU;
+  case cuda_tile::MemoryScope::TL_BLK:
+    return triton::MemSyncScope::CTA;
+  case cuda_tile::MemoryScope::SYS:
+    return triton::MemSyncScope::SYSTEM;
+  default:
+    llvm_unreachable("unknown cuda_tile memory scope");
+  }
+}
+
+struct ConvertAtomicRmwTko
+    : public OpConversionPattern<cuda_tile::AtomicRMWTkoOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::AtomicRMWTkoOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    // The token input is dropped by the pre-pass; a token result must not be
+    // consumed by anything (joins/fences are unsupported).
+    if (!op.getResultToken().use_empty())
+      return op.emitOpError("POC: used token results are not supported");
+    Type newResultType =
+        getTypeConverter()->convertType(op.getResult().getType());
+    auto newRmw = triton::AtomicRMWOp::create(
+        rewriter, op.getLoc(), newResultType,
+        convertAtomicRmwModeToTriton(op.getMode()), adaptor.getPointers(),
+        adaptor.getArg(), adaptor.getMask(),
+        convertAtomicRmwSemToTriton(op.getMemoryOrderingSemantics()),
+        convertAtomicRmwScopeToTriton(op.getMemoryScope()));
+    // Replace the value result with the tt.atomic_rmw result, drop the token.
+    rewriter.replaceOpWithMultiple(op, {{newRmw.getResult()}, {}});
     return success();
   }
 };
@@ -1543,6 +1647,30 @@ resolveTensorViewCast(Value partitionView, Operation *scope) {
   return tviewCast;
 }
 
+// True when the tensor view's base pointer derives from an int_to_ptr
+// (group-gemm style descriptor tables): the pointer is only known at
+// runtime, so the backend would lower descriptor accesses through a
+// shared-memory tensormap built inside the kernel. Those tensormaps need
+// 128B alignment the dynamic shared window does not guarantee (the static
+// dot staging ends at arbitrary offsets), producing misaligned-address
+// faults. List accesses therefore use plain pointer loads/stores.
+static bool basePointerFromIntToPtr(UnrealizedConversionCastOp tviewCast) {
+  Value base = tviewCast.getOperand(0);
+  for (int hops = 0; hops < 8 && base.getDefiningOp(); ++hops) {
+    Operation *def = base.getDefiningOp();
+    // Both spellings: the producer may already be converted (tt.int_to_ptr)
+    // when this pattern runs, or still be cuda_tile.int_to_ptr.
+    if (isa<cuda_tile::IntToPtrOp>(def) || isa<tt::IntToPtrOp>(def))
+      return true;
+    if (auto assume = dyn_cast<cuda_tile::AssumeOp>(def)) {
+      base = assume->getOperand(0);
+      continue;
+    }
+    break;
+  }
+  return false;
+}
+
 // Creates a `tt.make_tensor_desc` for the tensor view marker cast `tviewCast`
 // (block shape = tile shape of the partition view being loaded/stored) at the
 // marker's position.
@@ -1910,6 +2038,10 @@ struct ConvertLoadViewTko
     if (!pviewTy)
       return op.emitOpError("POC: load_view_tko is only supported on "
                             "partition views");
+    auto tvc = resolveTensorViewCast(adaptor.getView(), op);
+    if (succeeded(static_cast<LogicalResult>(tvc)) &&
+        basePointerFromIntToPtr(*tvc))
+      usePlain = true;
     // Huge tiles do not fit in shared memory for TMA staging; sub-16-byte
     // tiles are below the TMA minimum transfer size (invalid tensormap);
     // non-zero padding has no descriptor equivalent (plain 'other').
@@ -2014,6 +2146,10 @@ struct ConvertStoreViewTko
     if (!pviewTy)
       return op.emitOpError("POC: store_view_tko is only supported on "
                             "partition views");
+    auto tvc = resolveTensorViewCast(adaptor.getView(), op);
+    if (succeeded(static_cast<LogicalResult>(tvc)) &&
+        basePointerFromIntToPtr(*tvc))
+      usePlain = true;
     if (auto tileTy = dyn_cast<cuda_tile::TileType>(op.getTile().getType()))
       if (autoPlainLoads && !tmaFits(tileTy, maxTmaTileBytes))
         usePlain = true;
@@ -2133,8 +2269,8 @@ struct ConvertIf : public OpConversionPattern<cuda_tile::IfOp> {
   LogicalResult
   matchAndRewrite(cuda_tile::IfOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    if (isa<cuda_tile::TokenType>(op.getResult(0).getType()) &&
-        op->getNumResults() == 1)
+    if (op->getNumResults() == 1 &&
+        isa<cuda_tile::TokenType>(op.getResult(0).getType()))
       return op.emitOpError("POC: token-only if results are not supported");
     SmallVector<Type> resultTypes;
     if (failed(getTypeConverter()->convertTypes(op->getResultTypes(),
@@ -2565,7 +2701,7 @@ LogicalResult dropTokenInputs(Operation *scope) {
       .add<DropLoadTokenInput, DropStoreTokenInput, DropLoadViewTokenInput,
            DropStoreViewTokenInput, DropContinueTokenOperands,
            DropTokenLoopArgs, DropTokenLoopIterArgs, DropBreakTokenOperands,
-           EraseMakeToken,
+           DropAtomicRmwTokenInput, EraseMakeToken,
            EraseJoinTokens>(context);
   FrozenRewritePatternSet frozen(std::move(tokenPatterns));
   // Token dropping cascades (store input -> loop iter arg -> make_token)
@@ -2592,6 +2728,91 @@ LogicalResult dropTokenInputs(Operation *scope) {
     if (now == last)
       break; // no progress; remaining tokens are genuinely used
     last = now;
+  }
+  return success();
+}
+
+// Early-return guards (`if (c) { return } else {}`, emitted by cuTile for
+// grid-boundary checks) cannot be expressed in structured control flow: an
+// scf.if cannot terminate the enclosing function. Rewrite each guard as
+// `if (c) { yield } else { <remainder of the block> }`, which has the same
+// semantics because the if has no results. Guards nested in loops or inside
+// other regions are rejected (they would need to skip the enclosing regions
+// too). Repeated top-level guards nest into each other's else branch, so
+// iterate until no candidates remain.
+static LogicalResult guardEarlyReturns(triton::FuncOp func) {
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    SmallVector<cuda_tile::IfOp> guards;
+    func->walk([&](cuda_tile::IfOp ifOp) {
+      if (ifOp->getNumResults() != 0 || ifOp.getThenRegion().empty())
+        return;
+      Block &thenBlock = ifOp.getThenRegion().front();
+      // The then-region must be exactly `return`.
+      if (&thenBlock.front() != thenBlock.getTerminator() ||
+          !isa<cuda_tile::ReturnOp>(thenBlock.getTerminator()))
+        return;
+      // POC: only guards directly in the function body are supported.
+      if (ifOp->getParentOp() != func)
+        return;
+      guards.push_back(ifOp);
+    });
+    for (cuda_tile::IfOp ifOp : guards) {
+      Location loc = ifOp.getLoc();
+      OpBuilder builder(ifOp.getContext());
+      // 1. Empty the then-region: `return` becomes a plain `yield`.
+      Block &thenBlock = ifOp.getThenRegion().front();
+      thenBlock.getTerminator()->erase();
+      builder.setInsertionPointToEnd(&thenBlock);
+      cuda_tile::YieldOp::create(builder, loc);
+
+      // 2. Split the parent block right after the if: everything after the
+      //    guard belongs into the else branch.
+      Block *parent = ifOp->getBlock();
+      Block *rest = parent->splitBlock(++Block::iterator(ifOp));
+
+      // 3. Move the remainder into the else branch.
+      Block *elseBlock;
+      if (ifOp.getElseRegion().empty()) {
+        elseBlock = builder.createBlock(&ifOp.getElseRegion(),
+                                        ifOp.getElseRegion().end());
+      } else {
+        elseBlock = &ifOp.getElseRegion().front();
+      }
+      Operation *elseTerm = elseBlock->getTerminator();
+      for (Operation &o : llvm::make_early_inc_range(rest->without_terminator()))
+        o.moveBefore(elseBlock, elseTerm ? elseTerm->getIterator()
+                                         : elseBlock->end());
+
+      // 4. Terminator juggling: the remainder's terminator is the function's
+      //    tt.return at the top level, or the enclosing region's yield when
+      //    the guard nests inside an earlier guard's else branch.
+      if (isa<triton::ReturnOp>(rest->getTerminator()) ||
+          isa<cuda_tile::ReturnOp>(rest->getTerminator())) {
+        // The function terminator stays outside; the else branch ends with a
+        // fresh yield (unless one is already there) and the enclosing block
+        // regains its tt.return.
+        if (!elseTerm) {
+          builder.setInsertionPointToEnd(elseBlock);
+          cuda_tile::YieldOp::create(builder, loc);
+        }
+        builder.setInsertionPointToEnd(parent);
+        triton::ReturnOp::create(builder, loc);
+      } else {
+        // A yield: reuse it as the else terminator and give the enclosing
+        // block a fresh one.
+        Operation *restTerm = rest->getTerminator();
+        if (elseTerm)
+          restTerm->erase();
+        else
+          restTerm->moveBefore(elseBlock, elseBlock->end());
+        builder.setInsertionPointToEnd(parent);
+        cuda_tile::YieldOp::create(builder, loc);
+      }
+      rest->erase();
+      changed = true;
+    }
   }
   return success();
 }
@@ -2643,6 +2864,10 @@ struct ConvertCudaTileToTriton
     // 3. Drop token inputs from loads/stores and erase dead `make_token`s so
     //    the dialect conversion below never sees live token values.
     for (triton::FuncOp func : funcs) {
+      if (failed(guardEarlyReturns(func))) {
+        func->emitOpError("POC: failed to lower early-return guards");
+        return signalPassFailure();
+      }
       if (failed(dropTokenInputs(func))) {
         func->emitOpError("POC: failed to drop token inputs");
         return signalPassFailure();
@@ -2680,6 +2905,7 @@ struct ConvertCudaTileToTriton
         ConvertBroadcast,
         ConvertOffset,
         ConvertLoadPtrTko,
+        ConvertAtomicRmwTko,
         ConvertStorePtrTko,
         ConvertAddF,
         ConvertSubF,
