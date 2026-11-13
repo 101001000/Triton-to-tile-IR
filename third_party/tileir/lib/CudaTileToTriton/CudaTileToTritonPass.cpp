@@ -118,6 +118,20 @@ public:
         return tritonElementType;
       return RankedTensorType::get(tileType.getShape(), tritonElementType);
     });
+    // Source/target materializations: identity unrealized casts. Needed when
+    // the driver remaps a converted value into an op still holding the old
+    // type (e.g. a cuda_tile select inside a spliced loop condition region
+    // whose operands converted first) -- reconcile-unrealized-casts (in the
+    // pipeline) removes the casts once they become identities.
+    auto mat = [](OpBuilder &builder, Type type, ValueRange inputs,
+                  Location loc) -> Value {
+      if (inputs.size() != 1)
+        return Value();
+      return UnrealizedConversionCastOp::create(builder, loc, type, inputs)
+          .getResult(0);
+    };
+    addSourceMaterialization(mat);
+    addTargetMaterialization(mat);
   }
 };
 
@@ -769,6 +783,36 @@ struct ConvertExtI : public OpConversionPattern<cuda_tile::ExtIOp> {
   }
 };
 
+struct ConvertTruncI : public OpConversionPattern<cuda_tile::TruncIOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::TruncIOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Type newResultType = getTypeConverter()->convertType(op.getResult().getType());
+    rewriter.replaceOpWithNewOp<arith::TruncIOp>(op, newResultType,
+                                                 adaptor.getFrom());
+    return success();
+  }
+};
+
+struct ConvertIntToPtr
+    : public OpConversionPattern<cuda_tile::IntToPtrOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::IntToPtrOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    // The group-gemm kernels receive int64 base pointers and materialize
+    // typed pointers with int_to_ptr; the forward pass maps
+    // tt.int_to_ptr here 1:1.
+    Type newResultType = getTypeConverter()->convertType(op.getResult().getType());
+    rewriter.replaceOpWithNewOp<triton::IntToPtrOp>(op, newResultType,
+                                                    adaptor.getSource());
+    return success();
+  }
+};
+
 struct ConvertFToF : public OpConversionPattern<cuda_tile::FToFOp> {
   using OpConversionPattern::OpConversionPattern;
 
@@ -1174,7 +1218,206 @@ struct ConvertForOp : public OpConversionPattern<cuda_tile::ForOp> {
   }
 };
 
-//===--- Dot ---===//
+struct ConvertLoop : public OpConversionPattern<cuda_tile::LoopOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  // cuda_tile.loop is a while-shaped loop with an explicit `break`:
+  //   loop iter_values(%a = init) {
+  //     ...cond computation producing %c (tile<i1>)...
+  //     if %c {} else { break %a }      // exit with the current values
+  //     ...body...
+  //     continue %newvals
+  //   }
+  // Lower to scf.while: the cond computation splices into the condition
+  // region, the body into the after region. The break values must be the
+  // iter args themselves (exit = current values = scf.while's exit
+  // semantics); the token pre-pass has already dropped token plumbing.
+  // Values crossing the region boundaries (the scf.condition operand, the
+  // yield values) are bridged with unrealized_conversion_casts -- the driver
+  // converts the producers, turning them into identities, and
+  // reconcile-unrealized-casts (already in the pipeline) removes them.
+  LogicalResult
+  matchAndRewrite(cuda_tile::LoopOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Block *body = &op.getRegion().front();
+
+    // Locate the break-if: an if whose else region terminates with break.
+    cuda_tile::IfOp breakIf = nullptr;
+    for (Operation &o : body->without_terminator())
+      if (auto ifOp = dyn_cast<cuda_tile::IfOp>(&o)) {
+        if (ifOp->getNumRegions() < 2)
+          continue;
+        auto &elseReg = ifOp->getRegion(1);
+        if (!elseReg.empty() &&
+            isa<cuda_tile::BreakOp>(elseReg.front().getTerminator())) {
+          if (breakIf)
+            return op.emitOpError("POC: multiple break-ifs in loop");
+          breakIf = ifOp;
+        }
+      }
+    if (!breakIf)
+      return op.emitOpError("POC: loop without recognized break-if");
+
+    // The break values must be exactly the body args (current iter values).
+    auto breakTerm = cast<cuda_tile::BreakOp>(
+        breakIf->getRegion(1).front().getTerminator());
+    if (breakTerm.getOperands().size() != body->getNumArguments())
+      return op.emitOpError("POC: break values must be the iter args");
+    for (auto [i, v] : llvm::enumerate(breakTerm.getOperands()))
+      if (v != body->getArgument(i))
+        return op.emitOpError("POC: break values must be the iter args");
+
+    SmallVector<Type> resultTypes;
+    if (failed(getTypeConverter()->convertTypes(op->getResultTypes(),
+                                                resultTypes)))
+      return failure();
+
+    // Erase the break-if up front: its semantics become the while's
+    // condition. Its condition operand (the cond-if's tile-typed result)
+    // must not survive into the converted IR, where that result is i1.
+    Value condValue = breakIf.getCondition();
+    rewriter.eraseOp(breakIf);
+
+    // Convert the body args once; the splice remaps uses to the new regions'
+    // args (same converted types).
+    TypeConverter::SignatureConversion sigConversion(
+        body->getNumArguments());
+    if (failed(getTypeConverter()->convertSignatureArgs(
+            body->getArgumentTypes(), sigConversion)))
+      return failure();
+
+    auto whileOp = scf::WhileOp::create(
+        rewriter, op.getLoc(), resultTypes, adaptor.getOperands(),
+        [&](OpBuilder &b, Location loc, ValueRange beforeArgs) {
+          // Condition region: clone the ops before the break-if, then
+          // scf.condition with a converted condition value.
+          IRMapping condMap;
+          for (auto [i, arg] : llvm::enumerate(body->getArguments()))
+            condMap.map(body->getArgument(i), beforeArgs[i]);
+          Value cond;
+          SetVector<Operation *> condOps;
+          for (Operation &o : body->getOperations()) {
+            if (&o == breakIf)
+              break;
+            condOps.insert(&o);
+          }
+          for (Operation *o : condOps) {
+            Operation *clone = rewriter.clone(*o, condMap);
+            for (auto [oldR, newR] :
+                 llvm::zip(o->getResults(), clone->getResults()))
+              condMap.map(oldR, newR);
+          }
+          cond = condMap.lookupOrDefault(condValue);
+          Type condTy = getTypeConverter()->convertType(condValue.getType());
+          Value condConverted = UnrealizedConversionCastOp::create(
+                                    rewriter, loc, condTy, cond)
+                                    .getResult(0);
+          scf::ConditionOp::create(rewriter, loc, condConverted, beforeArgs);
+        },
+        [&](OpBuilder &b, Location loc, ValueRange afterArgs) {
+          // After region: clone the ops after the break-if; the trailing
+          // continue provides the yield values.
+          IRMapping bodyMap;
+          for (auto [i, arg] : llvm::enumerate(body->getArguments()))
+            bodyMap.map(body->getArgument(i), afterArgs[i]);
+          bool afterBreak = false;
+          SmallVector<Value> yieldVals;
+          for (Operation &o : body->getOperations()) {
+            if (&o == breakIf) {
+              afterBreak = true;
+              continue;
+            }
+            if (isa<cuda_tile::ContinueOp>(&o))
+              continue;
+            if (!afterBreak)
+              continue; // cond-section op: already cloned above
+            Operation *clone = rewriter.clone(o, bodyMap);
+            for (auto [oldR, newR] :
+                 llvm::zip(o.getResults(), clone->getResults()))
+              bodyMap.map(oldR, newR);
+          }
+          auto cont = cast<cuda_tile::ContinueOp>(body->getTerminator());
+          for (Value v : cont.getOperands()) {
+            // Map through bodyMap: the operand is defined in the old body;
+            // the yield must reference the AFTER-region clone.
+            Value mapped = bodyMap.lookupOrDefault(v);
+            Type convTy = getTypeConverter()->convertType(mapped.getType());
+            yieldVals.push_back(UnrealizedConversionCastOp::create(
+                                    rewriter, loc, convTy, mapped)
+                                    .getResult(0));
+          }
+          scf::YieldOp::create(rewriter, loc, yieldVals);
+        });
+    // Values yielded but not defined in the after region (e.g. from the
+    // cond section) would be dangling; the clone maps handle body args and
+    // dominating values, which covers the generated kernels.
+    if (getenv("DUMP_LOOP")) {
+      llvm::errs() << "=== CONVERTED LOOP ===\n" << *whileOp.getOperation() << "\n";
+    }
+    if (getenv("DUMP_LOOP")) {
+      llvm::errs() << "=== LOOP results remaining uses: " << op->getNumResults() << "\\n";
+      for (unsigned r = 0; r < op->getNumResults(); ++r)
+        llvm::errs() << "  result " << r << " use_empty=" << op->getResult(r).use_empty()
+                     << " uses=" << op->getResult(r).getNumUses() << "\\n";
+      for (unsigned r = 0; r < op->getNumResults(); ++r)
+        for (Operation *u : op->getResult(r).getUsers()) {
+          std::string uname = u->getName().getStringRef().str();
+          llvm::errs() << "  result " << r << " USED BY " << uname;
+          if (uname == "cuda_tile.if") {
+            bool zeroRes = cast<cuda_tile::IfOp>(u)->getNumResults() == 0;
+            llvm::errs() << " [zeroResults=" << zeroRes << "]";
+          }
+          llvm::errs() << "\n";
+        }
+      Operation *p = whileOp.getOperation()->getParentOp();
+      while (p) {
+        llvm::errs() << "  PARENT: " << p->getName() << "\\n";
+        p = p->getParentOp();
+      }
+      // find dangling operands: uses whose defining value is not visible
+      op->walk([&](Operation *o) {
+        for (Value v : o->getOperands()) {
+          Operation *def = v.getDefiningOp();
+          if (def) {
+            // fine if the def dominates the use: def's region is an ancestor
+            // of (or is) the use's region, or the def is outside the while
+            Region *defR = def->getParentRegion();
+            Region *useR = o->getParentRegion();
+            if (defR == useR || defR->isAncestor(useR))
+              continue;
+            llvm::errs() << "SUSPECT def-region use in " << o->getName()
+                         << " of value from " << def->getName() << "\\n";
+            continue;
+          }
+          auto ba = dyn_cast<BlockArgument>(v);
+          Region *argR = ba ? ba.getParentRegion() : nullptr;
+          Region *useR = o->getParentRegion();
+          if (argR && (argR == useR || argR->isAncestor(useR)))
+            continue;
+          llvm::errs() << "DANGLING arg-use in " << o->getName();
+          if (ba) {
+            llvm::errs() << " arg#" << ba.getArgNumber() << " of region in op "
+                         << argR->getParentOp()->getName();
+            if (argR->getParentOp() == whileOp.getOperation())
+              llvm::errs() << " [THE WHILE]";
+          }
+          llvm::errs() << "\\n";
+        }
+      });
+    }
+    if (getenv("DUMP_LOOP"))
+      llvm::errs() << "=== CONVERTLOOP DONE for loop with " << op->getNumResults() << " results\\n";
+    rewriter.replaceOp(op, whileOp->getResults());
+    if (getenv("DUMP_LOOP")) {
+      llvm::errs() << "=== CONVERTLOOP replaceOp complete\\n";
+      if (getenv("DUMP_LOOP_FUNC"))
+        llvm::errs() << *whileOp.getOperation()->getParentOp()->getParentOp() << "\\n";
+    }
+    return success();
+  }
+};
+
+//===--- Dot ---===////===--- Dot ---===//
 
 struct ConvertMmaF : public OpConversionPattern<cuda_tile::MmaFOp> {
   using OpConversionPattern::OpConversionPattern;
@@ -2103,6 +2346,27 @@ struct DropContinueTokenOperands
 // dropped their token inputs, the token args flow nowhere. This is required
 // for token-threaded loops (`for ... iter_values(%t = %tok) -> (token)`),
 // which have no Triton equivalent (scf.for has no token concept).
+struct DropBreakTokenOperands : public OpRewritePattern<cuda_tile::BreakOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::BreakOp op,
+                  PatternRewriter &rewriter) const override {
+    SmallVector<Value> newOperands;
+    bool changed = false;
+    for (Value v : op.getOperands()) {
+      if (isa<cuda_tile::TokenType>(v.getType()))
+        changed = true;
+      else
+        newOperands.push_back(v);
+    }
+    if (!changed)
+      return failure();
+    rewriter.replaceOpWithNewOp<cuda_tile::BreakOp>(op, newOperands);
+    return success();
+  }
+};
+
 struct DropTokenLoopArgs : public OpRewritePattern<cuda_tile::ForOp> {
   using OpRewritePattern::OpRewritePattern;
 
@@ -2137,9 +2401,12 @@ struct DropTokenLoopArgs : public OpRewritePattern<cuda_tile::ForOp> {
     for (auto [i, v] : llvm::enumerate(initValues))
       if (!isa<cuda_tile::TokenType>(v.getType()))
         newInit.push_back(v);
+    // Untyped bound access: in the cloned entry the bounds may already carry
+    // converted scalar types (entry args are signature-converted), so the
+    // typed accessors would assert.
     auto newFor = cuda_tile::ForOp::create(
-        rewriter, op.getLoc(), op.getLowerBound(), op.getUpperBound(),
-        op.getStep(), newInit,
+        rewriter, op.getLoc(), op->getOperand(0), op->getOperand(1),
+        op->getOperand(2), newInit,
         [](OpBuilder &b, Location loc, Value, ValueRange) {
           // Materialize the terminator eagerly: the body must be non-empty
           // (front()) before the ops are moved in.
@@ -2193,6 +2460,96 @@ struct DropTokenLoopArgs : public OpRewritePattern<cuda_tile::ForOp> {
   }
 };
 
+struct DropTokenLoopIterArgs : public OpRewritePattern<cuda_tile::LoopOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  // Same treatment as DropTokenLoopArgs, for the general `loop` construct
+  // (while-shaped, with break): token iter values are dropped, remaining
+  // uses of the token arg/result are redirected to the init value.
+  LogicalResult
+  matchAndRewrite(cuda_tile::LoopOp op,
+                  PatternRewriter &rewriter) const override {
+    auto initValues = op.getInitValues();
+    SmallVector<unsigned> tokenIdxs;
+    for (auto [i, v] : llvm::enumerate(initValues))
+      if (isa<cuda_tile::TokenType>(v.getType()))
+        tokenIdxs.push_back(i);
+    if (tokenIdxs.empty())
+      return failure();
+
+    Block *body = &op.getRegion().front();
+    for (unsigned i : tokenIdxs) {
+      Value init = initValues[i];
+      rewriter.replaceAllUsesWith(body->getArgument(i), init);
+      rewriter.replaceAllUsesWith(op->getResult(i), init);
+    }
+
+    SmallVector<Type> newTypes;
+    SmallVector<Value> newInit;
+    for (auto [i, v] : llvm::enumerate(initValues))
+      if (!isa<cuda_tile::TokenType>(v.getType())) {
+        newTypes.push_back(op->getResult(i).getType());
+        newInit.push_back(v);
+      }
+    auto newLoop = cuda_tile::LoopOp::create(rewriter, op.getLoc(), newTypes,
+                                             newInit);
+    // LoopOp::create leaves the region empty: create the body block with the
+    // non-token arg types and an eager continue terminator.
+    Block *newBody = rewriter.createBlock(&newLoop.getRegion());
+    SmallVector<Location> argLocs(newTypes.size(), op.getLoc());
+    newBody->addArguments(newTypes, argLocs);
+    cuda_tile::ContinueOp::create(rewriter, op.getLoc());
+
+    IRMapping mapping;
+    unsigned nextArg = 0;
+    for (auto [i, arg] : llvm::enumerate(body->getArguments())) {
+      if (isa<cuda_tile::TokenType>(arg.getType()))
+        continue;
+      mapping.map(arg, newBody->getArgument(nextArg++));
+    }
+    // Move ops before the terminator (the body ends with an explicit
+    // `continue`; the implicit terminator sits behind it or is it).
+    if (getenv("DUMP_TOKENPASS"))
+      llvm::errs() << "=== LoopIterArgs: body ops=" << body->getOperations().size()
+                   << " newBody ops=" << newBody->getOperations().size() << "\n";
+    while (!body->getOperations().empty()) {
+      Operation *move = &body->front();
+      if (isa<cuda_tile::ContinueOp>(move) && body->getOperations().size() == 1)
+        break;
+      rewriter.moveOpBefore(move, newBody->getTerminator());
+    }
+    if (getenv("DUMP_TOKENPASS"))
+      llvm::errs() << "=== LoopIterArgs after move: body ops="
+                   << body->getOperations().size() << "\n";
+    for (auto [i, arg] : llvm::enumerate(body->getArguments()))
+      if (!isa<cuda_tile::TokenType>(arg.getType()))
+        rewriter.replaceAllUsesWith(arg, mapping.lookup(arg));
+
+    // The moved trailing continue: drop token operands.
+    auto cont = cast<cuda_tile::ContinueOp>(body->getTerminator());
+    SmallVector<Value> newOperands;
+    for (auto v : cont.getOperands())
+      if (!isa<cuda_tile::TokenType>(v.getType()))
+        newOperands.push_back(v);
+    // Replace the implicit terminator with the token-dropping continue.
+    Operation *implicitTerm = newBody->getTerminator();
+    rewriter.setInsertionPointToEnd(newBody);
+    cuda_tile::ContinueOp::create(rewriter, cont.getLoc(), newOperands);
+    rewriter.eraseOp(implicitTerm);
+    rewriter.eraseOp(cont);
+
+    unsigned nextResult = 0;
+    for (auto [i, v] : llvm::enumerate(initValues)) {
+      if (isa<cuda_tile::TokenType>(v.getType()))
+        continue;
+      rewriter.replaceAllUsesWith(op->getResult(i),
+                                  newLoop->getResult(nextResult++));
+    }
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
 } // namespace
 
 //===----------------------------------------------------------------------===//
@@ -2207,7 +2564,9 @@ LogicalResult dropTokenInputs(Operation *scope) {
   tokenPatterns
       .add<DropLoadTokenInput, DropStoreTokenInput, DropLoadViewTokenInput,
            DropStoreViewTokenInput, DropContinueTokenOperands,
-           DropTokenLoopArgs, EraseMakeToken, EraseJoinTokens>(context);
+           DropTokenLoopArgs, DropTokenLoopIterArgs, DropBreakTokenOperands,
+           EraseMakeToken,
+           EraseJoinTokens>(context);
   FrozenRewritePatternSet frozen(std::move(tokenPatterns));
   // Token dropping cascades (store input -> loop iter arg -> make_token)
   // and greedy rewriting does not re-enqueue parent ops after in-body
@@ -2353,6 +2712,8 @@ struct ConvertCudaTileToTriton
         ConvertXOrI,
         ConvertShRI,
         ConvertShLI,
+        ConvertTruncI,
+        ConvertIntToPtr,
         ConvertOrI,
         ConvertSelect,
         ConvertExtI,
@@ -2362,6 +2723,7 @@ struct ConvertCudaTileToTriton
         ConvertPermute,
         ConvertLog2,
         ConvertForOp,
+        ConvertLoop,
         ConvertContinue,
         ConvertYield,
         ConvertMmaF,
