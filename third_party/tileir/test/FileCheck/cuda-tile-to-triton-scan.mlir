@@ -197,3 +197,30 @@ module {
 // CHECK: %[[VT:.*]] = tt.load
 // CHECK: math.tanh %[[VT]] : tensor<64xf32>
 // CHECK: tt.store
+
+// -----
+
+// CHECK-LABEL: tt.func public @log_tile
+module {
+  cuda_tile.module @cuda_tile_module {
+    entry @log_tile(%arg0: tile<ptr<f32>>, %arg1: tile<ptr<f32>>) {
+      %assume_a = assume div_by<16>, %arg0 : tile<ptr<f32>>
+      %assume_o = assume div_by<16>, %arg1 : tile<ptr<f32>>
+      %iota = iota : tile<64xi32>
+      %ra = reshape %assume_a : tile<ptr<f32>> -> tile<1xptr<f32>>
+      %ba = broadcast %ra : tile<1xptr<f32>> -> tile<64xptr<f32>>
+      %ro = reshape %assume_o : tile<ptr<f32>> -> tile<1xptr<f32>>
+      %bo = broadcast %ro : tile<1xptr<f32>> -> tile<64xptr<f32>>
+      %pa = offset %ba, %iota : tile<64xptr<f32>>, tile<64xi32> -> tile<64xptr<f32>>
+      %po = offset %bo, %iota : tile<64xptr<f32>>, tile<64xi32> -> tile<64xptr<f32>>
+      %va, %ta = load_ptr_tko weak %pa : tile<64xptr<f32>> -> tile<64xf32>, token
+      %l = log %va : tile<64xf32>
+      %to = store_ptr_tko weak %po, %l : tile<64xptr<f32>>, tile<64xf32> -> token
+      return
+    }
+  }
+}
+
+// CHECK: %[[VL:.*]] = tt.load
+// CHECK: math.log %[[VL]] : tensor<64xf32>
+// CHECK: tt.store
