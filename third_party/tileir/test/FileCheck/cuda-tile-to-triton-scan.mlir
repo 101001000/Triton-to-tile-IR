@@ -224,3 +224,37 @@ module {
 // CHECK: %[[VL:.*]] = tt.load
 // CHECK: math.log %[[VL]] : tensor<64xf32>
 // CHECK: tt.store
+
+// -----
+
+// extract lowers to tt.gather: out[m, 0] = src[m, idx] along the sliced dim.
+// CHECK-LABEL: tt.func public @extract_col
+module {
+  cuda_tile.module @cuda_tile_module {
+    entry @extract_col(%arg0: tile<ptr<f32>>, %arg1: tile<ptr<f32>>) {
+      %assume_a = assume div_by<16>, %arg0 : tile<ptr<f32>>
+      %assume_o = assume div_by<16>, %arg1 : tile<ptr<f32>>
+      %c0 = constant <i32: 0> : tile<i32>
+      %c1 = constant <i32: 1> : tile<i32>
+      %wt = constant <f32: 0.0> : tile<8x8xf32>
+      %e = extract %wt[%c0, %c1] : tile<8x8xf32> -> tile<8x1xf32>
+      %ra = reshape %assume_a : tile<ptr<f32>> -> tile<1x1xptr<f32>>
+      %ba = broadcast %ra : tile<1x1xptr<f32>> -> tile<8x1xptr<f32>>
+      %i0 = iota : tile<8xi32>
+      %i0r = reshape %i0 : tile<8xi32> -> tile<8x1xi32>
+      %pa = offset %ba, %i0r : tile<8x1xptr<f32>>, tile<8x1xi32> -> tile<8x1xptr<f32>>
+      %va, %ta = load_ptr_tko weak %pa : tile<8x1xptr<f32>> -> tile<8x1xf32>, token
+      %ro = reshape %assume_o : tile<ptr<f32>> -> tile<1x1xptr<f32>>
+      %bo = broadcast %ro : tile<1x1xptr<f32>> -> tile<8x1xptr<f32>>
+      %po = offset %bo, %i0r : tile<8x1xptr<f32>>, tile<8x1xi32> -> tile<8x1xptr<f32>>
+      %to = store_ptr_tko weak %po, %e : tile<8x1xptr<f32>>, tile<8x1xf32> -> token
+      return
+    }
+  }
+}
+
+// CHECK: %[[SRC:.*]] = arith.constant dense<0.000000e+00> : tensor<8x8xf32>
+// CHECK: %[[IDX:.*]] = tt.splat
+// CHECK: %[[IDXV:.*]] = tt.broadcast %{{.*}} : tensor<1x1xi32> -> tensor<8x1xi32>
+// CHECK: tt.gather %[[SRC]][%[[IDXV]]] {axis = 1 : i32} : (tensor<8x8xf32>, tensor<8x1xi32>) -> tensor<8x1xf32>
+// CHECK: tt.store

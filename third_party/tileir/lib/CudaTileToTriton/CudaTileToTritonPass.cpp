@@ -1932,6 +1932,84 @@ struct ConvertLog : public OpConversionPattern<cuda_tile::LogOp> {
   }
 };
 
+struct ConvertExtract : public OpConversionPattern<cuda_tile::ExtractOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::ExtractOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    // extract %src[i0, ..., iN] : tile<S> -> tile<R> takes the block
+    // [i_d * R_d, (i_d+1) * R_d) along each dim. Lower to one tt.gather per
+    // dim whose block is smaller than the source dim (tt.gather is lowered
+    // by both the NVIDIA and Intel backends); full-size dims pass through
+    // untouched. Untyped operand access: the typed accessor asserts when a
+    // producer was already converted.
+    auto srcTileTy = dyn_cast<cuda_tile::TileType>(op->getOperand(0).getType());
+    auto resTileTy = dyn_cast<cuda_tile::TileType>(op.getResult().getType());
+    if (!srcTileTy || !resTileTy)
+      return failure();
+    ArrayRef<int64_t> srcShape = srcTileTy.getShape();
+    ArrayRef<int64_t> resShape = resTileTy.getShape();
+    if (srcShape.size() != resShape.size() || srcShape.empty())
+      return op.emitOpError("POC: extract rank mismatch or scalar source");
+    auto srcTy = dyn_cast<RankedTensorType>(adaptor.getSource().getType());
+    if (!srcTy)
+      return failure();
+    Location loc = op.getLoc();
+
+    Value cur = adaptor.getSource();
+    SmallVector<int64_t> curShape(srcShape.begin(), srcShape.end());
+    auto indices = adaptor.getIndices();
+    for (unsigned d = 0; d < srcShape.size(); ++d) {
+      int64_t blockSize = resShape[d];
+      if (blockSize == srcShape[d])
+        continue; // full slice: dim untouched
+      if (srcShape[d] % blockSize != 0)
+        return op.emitOpError("POC: extract block size does not divide source");
+
+      // index tensor: curShape with dim d replaced by blockSize, filled with
+      // i_d * blockSize + [0, blockSize).
+      SmallVector<int64_t> idxShape(curShape.begin(), curShape.end());
+      idxShape[d] = blockSize;
+      auto idxTy = RankedTensorType::get(idxShape, rewriter.getI32Type());
+
+      // 1-D base iota [0, blockSize).
+      auto base1dTy = RankedTensorType::get({blockSize}, rewriter.getI32Type());
+      SmallVector<APInt> baseVals;
+      for (int64_t i = 0; i < blockSize; ++i)
+        baseVals.push_back(APInt(32, i));
+      auto base1d = arith::ConstantOp::create(
+          rewriter, loc, base1dTy, DenseElementsAttr::get(base1dTy, baseVals));
+
+      // offset = i_d * blockSize, splat over the 1-D tensor.
+      if (d >= indices.size())
+        return op.emitOpError("POC: extract missing index for dim");
+      auto blkCst = arith::ConstantOp::create(
+          rewriter, loc, rewriter.getI32Type(),
+          rewriter.getI32IntegerAttr(blockSize));
+      auto scaled = arith::MulIOp::create(rewriter, loc, indices[d], blkCst);
+      auto offSplat = tt::SplatOp::create(
+          rewriter, loc,
+          RankedTensorType::get({blockSize}, rewriter.getI32Type()), scaled);
+      auto idx1d = arith::AddIOp::create(rewriter, loc, base1d, offSplat);
+
+      // reshape 1-D -> (1, ..., blockSize, ..., 1), then broadcast to idxShape.
+      SmallVector<int64_t> unitShape(idxShape.size(), 1);
+      unitShape[d] = blockSize;
+      auto unitTy = RankedTensorType::get(unitShape, rewriter.getI32Type());
+      auto unit = tt::ReshapeOp::create(rewriter, loc, unitTy, idx1d);
+      auto idxFull = tt::BroadcastOp::create(rewriter, loc, idxTy, unit);
+
+      auto outTy =
+          RankedTensorType::get(idxShape, srcTy.getElementType());
+      cur = triton::GatherOp::create(rewriter, loc, outTy, cur, idxFull, d);
+      curShape = idxShape;
+    }
+    rewriter.replaceOp(op, cur);
+    return success();
+  }
+};
+
 // POC: `assume` carries information (divisibility, bounds) that has no home
 // in the reverse translation yet, so it is dropped.
 struct ConvertAssume : public OpConversionPattern<cuda_tile::AssumeOp> {
@@ -2214,6 +2292,7 @@ struct ConvertCudaTileToTriton
         ConvertAbsF,
         ConvertTanH,
         ConvertLog,
+        ConvertExtract,
         ConvertAddI,
         ConvertMulI,
         ConvertSubI,
