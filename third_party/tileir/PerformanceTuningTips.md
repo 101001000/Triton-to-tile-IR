@@ -19,13 +19,12 @@ before comparing timings.
 
 | Workload | Starting points |
 |----------|-----------------|
-| GEMM and attention | Try `occupancy` 1–2, then vary tile dimensions and `num_stages`; compare tensor descriptors with pointer loads where applicable. |
-| Elementwise, reductions and normalization | Start with `occupancy=4`, then compare 1, 2 and 8; tune tile dimensions against register pressure. |
+| GEMM and attention | Try `max_occupancy` 1–2, then vary tile dimensions and `num_stages`; compare tensor descriptors with pointer loads where applicable. |
+| Elementwise, reductions and normalization | Start with `max_occupancy=4`, then compare 1, 2 and 8; tune tile dimensions against register pressure. |
 | Wide GEMMs | Compare `num_ctas=1` and 2 with larger tiles, subject to the GPU and operation's support. |
 
 These are search heuristics, not guaranteed best configurations. Tensor descriptors
-must satisfy their shape and alignment requirements. On CUDA 13.4, use one CTA for
-kernels affected by the known multi-CTA atomic CAS issue.
+must satisfy their shape and alignment requirements.
 
 Use kernel-specific tile parameter names in `triton.Config`. For a matmul kernel
 whose constexpr arguments are `BLOCK_SIZE_M`, `BLOCK_SIZE_N` and `BLOCK_SIZE_K`,
@@ -37,7 +36,7 @@ import triton
 configs = [
     triton.Config(
         {"BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 32,
-         "occupancy": occupancy},
+         "max_occupancy": occupancy},
         num_warps=4, num_stages=stages, num_ctas=1,
     )
     for stages in (3, 4, 6)
@@ -65,9 +64,11 @@ before accepting a performance change.
 
 ### New Hints & Configs for CUDA Tile IR Backend
 
-#### **occupancy** (Critical)
+#### **max_occupancy** (Critical)
 
-The **occupancy** hint accepts an integer N from 1 to 32, indicating that the programmer expects N active thread blocks to run simultaneously per SM. This hint is 1 by default and is worth tuning for many SIMT compute-intensive kernels.
+The **max_occupancy** hint accepts an integer N from 1 to 32, indicating that the programmer expects N active thread blocks to run simultaneously per SM. This hint is 1 by default and is worth tuning for many SIMT compute-intensive kernels.
+
+On the CUDA Tile IR backend `max_occupancy` is a compilation hint. It does not reserve shared memory at launch and does not enforce a limit on the number of resident thread blocks, which is how the PTX backend implements the option of the same name. Leaving it unset keeps the default hint of 1; values above 32 are accepted and use the hint 32. The earlier spelling `occupancy` is still accepted and selects the same option and the same compilation cache entry; passing both with different values is an error.
 
 #### Numerical Precision Options (approx & ftz)
 
@@ -87,7 +88,7 @@ Setting **num_ctas=2** is critical for dense dot-related workloads on specific h
 
 #### num_warps
 
-On this CUDA 13.4 branch, `num_warps` is forwarded as the public `num_worker_warps_per_cta` optimization hint. The default is 4. It is a compiler hint, so validate the generated kernel and measure each configuration rather than assuming a fixed PTX warp layout.
+On this CUDA 13.5 branch, `num_warps` is forwarded as the public `num_worker_warps_per_cta` optimization hint. The default is 4. It is a compiler hint, so validate the generated kernel and measure each configuration rather than assuming a fixed PTX warp layout.
 
 #### num_stages
 
@@ -115,7 +116,7 @@ Manual slicing approaches (such as `EPILOGUE_SUBTILE` in `python/tutorials/09-pe
 
 ## Historical Performance Benchmarks on B200(1000W)
 
-The following measurements and CUDA 13.1 observations above are historical. They are not a CUDA 13.4 performance baseline; remeasure the workload with its actual toolchain and configuration.
+The following measurements and CUDA 13.1 observations above are historical. They are not a CUDA 13.5 performance baseline; remeasure the workload with its actual toolchain and configuration.
 
 ```bash
 sudo nvidia-smi -i 0 -pm 1; sudo nvidia-smi -i 0 -pl 1000; sudo nvidia-smi -i 0 -lgc 1800
