@@ -160,6 +160,25 @@ struct DropLoadTokenInput : public OpRewritePattern<cuda_tile::LoadPtrTkoOp> {
   }
 };
 
+struct DropAtomicRedViewTokenInput
+    : public OpRewritePattern<cuda_tile::AtomicRedViewTkoOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::AtomicRedViewTkoOp op,
+                  PatternRewriter &rewriter) const override {
+    if (!op.getToken())
+      return failure();
+    auto newOp = cuda_tile::AtomicRedViewTkoOp::create(
+        rewriter, op.getLoc(), op.getResultToken().getType(),
+        op.getMemoryOrderingSemanticsAttr(), op.getMemoryScopeAttr(),
+        op.getView(), op.getIndex(), op.getModeAttr(), op.getValue(),
+        /*token=*/nullptr, op.getInboundsAttr());
+    rewriter.replaceOp(op, newOp);
+    return success();
+  }
+};
+
 struct DropAtomicRmwTokenInput
     : public OpRewritePattern<cuda_tile::AtomicRMWTkoOp> {
   using OpRewritePattern::OpRewritePattern;
@@ -281,11 +300,26 @@ struct ConvertIota : public OpConversionPattern<cuda_tile::IotaOp> {
         !isa<IntegerType>(newResultType.getElementType()))
       return op.emitOpError("POC: iota is only supported on 1-d integer tiles");
     auto elemType = cast<IntegerType>(newResultType.getElementType());
-    if (elemType.getWidth() != 32)
-      return op.emitOpError("POC: iota is only supported on i32 tiles");
     int64_t n = newResultType.getShape().front();
-    rewriter.replaceOpWithNewOp<triton::MakeRangeOp>(op, newResultType,
-                                                     /*start=*/0, /*end=*/n);
+    if (elemType.getWidth() == 32) {
+      rewriter.replaceOpWithNewOp<triton::MakeRangeOp>(op, newResultType,
+                                                       /*start=*/0, /*end=*/n);
+      return success();
+    }
+    // tt.make_range only produces i32. Other widths (e.g. i64 offsets) are
+    // built from an i32 range and extended/truncated; the range [0, n) is
+    // non-negative, so sign extension is exact.
+    if (n > std::numeric_limits<int32_t>::max())
+      return op.emitOpError("iota length does not fit in an i32 range");
+    auto i32Type =
+        RankedTensorType::get(newResultType.getShape(), rewriter.getI32Type(),
+                              newResultType.getEncoding());
+    Value range = triton::MakeRangeOp::create(rewriter, op.getLoc(), i32Type,
+                                              /*start=*/0, /*end=*/n);
+    if (elemType.getWidth() > 32)
+      rewriter.replaceOpWithNewOp<arith::ExtSIOp>(op, newResultType, range);
+    else
+      rewriter.replaceOpWithNewOp<arith::TruncIOp>(op, newResultType, range);
     return success();
   }
 };
@@ -945,7 +979,56 @@ struct ConvertFToF : public OpConversionPattern<cuda_tile::FToFOp> {
     bool fromTF32 = fromTileTy && isa<FloatTF32Type>(fromTileTy.getElementType());
     bool toTF32 = isa<FloatTF32Type>(toType.getElementType());
     if (fromTF32 || toTF32) {
-      rewriter.replaceOp(op, adaptor.getFrom());
+      // tf32 is carried as f32. Only the f32 <-> tf32 rounding is an
+      // identity; other sources/destinations (e.g. bf16 -> tf32 operands of
+      // a tf32 mmaf) still need the f32 widening/narrowing, which is exact
+      // for bf16/f16 -> tf32.
+      Value from = adaptor.getFrom();
+      auto fromTensorTy = cast<RankedTensorType>(from.getType());
+      auto toTensorTy = cast<RankedTensorType>(newResultType);
+      unsigned convFrom = fromTensorTy.getElementTypeBitWidth();
+      unsigned convTo = toTensorTy.getElementTypeBitWidth();
+      if (fromTensorTy.getElementType() == toTensorTy.getElementType()) {
+        if (toTF32 && !fromTF32 && toTensorTy.getElementType().isF32()) {
+          // f32 -> tf32: round the mantissa to 10 bits explicitly
+          // (round-to-nearest, ties away; cvt.rna.tf32.f32). Triton's tf32
+          // dot truncates its f32 operands instead, which loses up to one
+          // tf32 ulp per operand and drifts from cuTile/cuBLAS results.
+          Location loc = op.getLoc();
+          auto i32Ty = RankedTensorType::get(toTensorTy.getShape(),
+                                             rewriter.getI32Type(),
+                                             toTensorTy.getEncoding());
+          auto splatI32 = [&](int32_t v) -> Value {
+            return arith::ConstantOp::create(
+                rewriter, loc, i32Ty,
+                DenseElementsAttr::get(i32Ty, rewriter.getI32IntegerAttr(v)));
+          };
+          Value bits = triton::BitcastOp::create(rewriter, loc, i32Ty, from);
+          bits = arith::AddIOp::create(rewriter, loc, bits, splatI32(0x1000));
+          bits = arith::AndIOp::create(rewriter, loc, bits,
+                                       splatI32((int32_t)0xFFFFE000u));
+          rewriter.replaceOpWithNewOp<triton::BitcastOp>(op, toTensorTy, bits);
+        } else {
+          rewriter.replaceOp(op, from);
+        }
+      } else if (convTo > convFrom)
+        rewriter.replaceOpWithNewOp<arith::ExtFOp>(op, newResultType, from);
+      else
+        rewriter.replaceOpWithNewOp<arith::TruncFOp>(op, newResultType, from);
+      return success();
+    }
+    // FP8 conversions: arith.extf/truncf to or from 8-bit floats have no
+    // LLVM lowering in Triton ('llvm.fptrunc' rejects f8 types). tt.fp_to_fp
+    // is the portable form each backend lowers natively or by emulation;
+    // narrowing needs an explicit rounding mode (RTNE, as cuTile's ftof).
+    if (fromWidth <= 8 || toWidth <= 8) {
+      triton::RoundingModeAttr rounding;
+      if (toWidth < fromWidth)
+        rounding = triton::RoundingModeAttr::get(rewriter.getContext(),
+                                                 triton::RoundingMode::RTNE);
+      rewriter.replaceOpWithNewOp<triton::FpToFpOp>(op, newResultType,
+                                                    adaptor.getFrom(),
+                                                    rounding);
       return success();
     }
     if (toWidth > fromWidth)
@@ -1555,48 +1638,129 @@ struct ConvertMmaF : public OpConversionPattern<cuda_tile::MmaFOp> {
     auto inputPrecisionAttr =
         triton::InputPrecisionAttr::get(rewriter.getContext(), inputPrecision);
 
-    // Triton's dot lowering pads the K dim to the MMA requirement (16) by
-    // *replicating* the K operand lanes cyclically instead of zero-filling,
-    // which scales the result by 16/K for K < 16 (verified numerically:
-    // a K=1 dot returns 16x and a K=8 dot 2x the correct result on sm_120).
-    // The cuTile mmaf these kernels use has no such issue, so scale the dot
-    // result back by K/16. Only exact for power-of-two K, which is all the
-    // cuTile kernels generate (TILE_N is always a power of two).
-    auto lhsTileTy =
-        dyn_cast<cuda_tile::TileType>(op->getOperand(0).getType());
-    int64_t kDim = lhsTileTy ? lhsTileTy.getShape()[1] : 0;
-
-    bool needsScale = lhsTileTy && kDim > 0 && kDim < 16 &&
-                      (kDim & (kDim - 1)) == 0;
-    if (!needsScale) {
-      rewriter.replaceOpWithNewOp<triton::DotOp>(op, newResultType, lhs, rhs,
-                                                 adaptor.getAcc(),
-                                                 inputPrecisionAttr);
-      return success();
+    // Small-K dots: Triton's MMA path requires K * bitwidth >= 256 (K >= 16
+    // for 16-bit operands) and asserts otherwise; cuTile's mmaf accepts any
+    // K (e.g. K=1 outer products in split-KV decode). Tensor cores do not
+    // help at such K anyway, so lower these exactly as a broadcasted
+    // multiply + sum over K in the accumulator type:
+    //   acc + sum_k a[:, k, None] * b[None, k, :]
+    auto lhsTensorTy = dyn_cast<RankedTensorType>(lhs.getType());
+    auto rhsTensorTy = dyn_cast<RankedTensorType>(rhs.getType());
+    auto accTensorTy = dyn_cast<RankedTensorType>(adaptor.getAcc().getType());
+    if (lhsTensorTy && rhsTensorTy && accTensorTy &&
+        lhsTensorTy.getRank() == 2 && rhsTensorTy.getRank() == 2) {
+      int64_t m = lhsTensorTy.getShape()[0];
+      int64_t k = lhsTensorTy.getShape()[1];
+      int64_t n = rhsTensorTy.getShape()[1];
+      unsigned bits = lhsTensorTy.getElementTypeBitWidth();
+      if (inputPrecision == triton::InputPrecision::TF32)
+        bits = 32;
+      if (bits > 0 && k * (int64_t)bits < 256)
+        return lowerSmallKDot(op, lhs, rhs, adaptor.getAcc(), m, k, n,
+                              accTensorTy, rewriter);
     }
 
-    auto dot = triton::DotOp::create(rewriter, loc, newResultType, lhs, rhs,
-                                     adaptor.getAcc(), inputPrecisionAttr);
-    double scale = (double)kDim / 16.0;
-    auto scaleAttr = rewriter.getFloatAttr(rewriter.getF32Type(), scale);
-    auto scaleSplat = tt::SplatOp::create(
-        rewriter, loc, cast<RankedTensorType>(newResultType),
-        arith::ConstantOp::create(rewriter, loc, rewriter.getF32Type(),
-                                  scaleAttr));
-    rewriter.replaceOpWithNewOp<arith::MulFOp>(op, newResultType, dot,
-                                               scaleSplat);
+    rewriter.replaceOpWithNewOp<triton::DotOp>(op, newResultType, lhs, rhs,
+                                               adaptor.getAcc(),
+                                               inputPrecisionAttr);
+    return success();
+  }
+
+private:
+  static LogicalResult lowerSmallKDot(cuda_tile::MmaFOp op, Value lhs,
+                                      Value rhs, Value acc, int64_t m,
+                                      int64_t k, int64_t n,
+                                      RankedTensorType accTy,
+                                      ConversionPatternRewriter &rewriter) {
+    Location loc = op.getLoc();
+    auto accElt = dyn_cast<FloatType>(accTy.getElementType());
+    if (!accElt)
+      return op.emitOpError("small-K mmaf requires a float accumulator");
+    auto toAcc = [&](Value v, ArrayRef<int64_t> shape) -> Value {
+      auto ty = cast<RankedTensorType>(v.getType());
+      if (ty.getElementType() == accElt)
+        return v;
+      auto newTy = RankedTensorType::get(shape, accElt);
+      if (ty.getElementTypeBitWidth() < accElt.getWidth())
+        return arith::ExtFOp::create(rewriter, loc, newTy, v);
+      return arith::TruncFOp::create(rewriter, loc, newTy, v);
+    };
+    // a: [M,K] -> [M,K,1] -> [M,K,N]; b: [K,N] -> [1,K,N] -> [M,K,N].
+    Value a = toAcc(lhs, {m, k});
+    Value b = toAcc(rhs, {k, n});
+    Value a3 = triton::ExpandDimsOp::create(rewriter, loc, a, 2);
+    Value b3 = triton::ExpandDimsOp::create(rewriter, loc, b, 0);
+    auto fullTy = RankedTensorType::get({m, k, n}, accElt);
+    a3 = triton::BroadcastOp::create(rewriter, loc, fullTy, a3);
+    b3 = triton::BroadcastOp::create(rewriter, loc, fullTy, b3);
+    Value prod = arith::MulFOp::create(rewriter, loc, a3, b3);
+    Value sum;
+    if (k == 1) {
+      sum = triton::ReshapeOp::create(rewriter, loc,
+                                      ArrayRef<int64_t>{m, n}, prod);
+    } else {
+      auto reduce = triton::ReduceOp::create(rewriter, loc,
+                                             ValueRange{prod}, /*axis=*/1);
+      Block *body = rewriter.createBlock(&reduce.getRegion(), {},
+                                         {accElt, accElt}, {loc, loc});
+      rewriter.setInsertionPointToEnd(body);
+      Value add = arith::AddFOp::create(rewriter, loc, body->getArgument(0),
+                                        body->getArgument(1));
+      triton::ReduceReturnOp::create(rewriter, loc, ValueRange{add});
+      rewriter.setInsertionPointAfter(reduce);
+      sum = reduce.getResult()[0];
+    }
+    rewriter.replaceOpWithNewOp<arith::AddFOp>(op, acc, sum);
     return success();
   }
 };
 
-//===--- Descriptor views ---===//===--- Descriptor views ---===//===--- Descriptor views ---===//===--- Descriptor views ---===//===--- Descriptor views ---===//
+// Divisibility of each dynamic stride of a make_tensor_view, recorded before
+// conversion (while the `assume div_by` chains are still visible) and
+// carried on the tensor-view marker cast. TMA needs every non-innermost row
+// pitch to be a 16-byte multiple; a dynamic stride is only TMA-safe when its
+// known divisibility proves it.
+static constexpr llvm::StringLiteral kDynStrideDivAttr =
+    "cuda_tile_to_triton.dyn_stride_div";
 
-// The view-defining ops are rewritten into `unrealized_conversion_cast`
-// markers that preserve the chain: the driver's dominance-ordered walk
-// converts a view's operands before its consumers, so by the time a
-// load/store/index-space query is converted, the marker casts hold
-// already-converted (Triton-typed) operands. The dead markers are erased
-// after the conversion.
+static uint64_t knownDivisor(Value v) {
+  uint64_t div = 1;
+  for (int hops = 0; hops < 16 && v; ++hops) {
+    Operation *def = v.getDefiningOp();
+    if (!def)
+      break;
+    if (auto assume = dyn_cast<cuda_tile::AssumeOp>(def)) {
+      if (auto divBy = dyn_cast<cuda_tile::DivByAttr>(
+              Attribute(assume.getPredicateAttr()))) {
+        if (!divBy.getEvery() && !divBy.getAlong())
+          div = std::max<uint64_t>(div, divBy.getDivisor());
+      }
+      v = assume->getOperand(0);
+      continue;
+    }
+    if (auto cst = dyn_cast<cuda_tile::ConstantOp>(def)) {
+      if (auto dense = dyn_cast<DenseIntElementsAttr>(cst.getValue()))
+        if (dense.isSplat()) {
+          int64_t c = dense.getSplatValue<APInt>().getSExtValue();
+          if (c != 0)
+            div = std::max<uint64_t>(div, (uint64_t)std::llabs(c));
+        }
+      break;
+    }
+    break;
+  }
+  return div;
+}
+
+static void annotateStrideDivisibility(Operation *scope) {
+  scope->walk([](cuda_tile::MakeTensorViewOp op) {
+    SmallVector<int64_t> divs;
+    for (Value s : op.getDynamicStrides())
+      divs.push_back((int64_t)knownDivisor(s));
+    op->setAttr(kDynStrideDivAttr,
+                DenseI64ArrayAttr::get(op.getContext(), divs));
+  });
+}
 
 struct ConvertMakeTensorView
     : public OpConversionPattern<cuda_tile::MakeTensorViewOp> {
@@ -1611,8 +1775,10 @@ struct ConvertMakeTensorView
                     adaptor.getDynamicShape().end());
     operands.append(adaptor.getDynamicStrides().begin(),
                     adaptor.getDynamicStrides().end());
-    rewriter.replaceOpWithNewOp<UnrealizedConversionCastOp>(
+    auto marker = rewriter.replaceOpWithNewOp<UnrealizedConversionCastOp>(
         op, op.getResult().getType(), operands);
+    if (Attribute divs = op->getAttr(kDynStrideDivAttr))
+      marker->setAttr(kDynStrideDivAttr, divs);
     return success();
   }
 };
@@ -1653,7 +1819,11 @@ resolveTensorViewCast(Value partitionView, Operation *scope) {
 // shared-memory tensormap built inside the kernel. Those tensormaps need
 // 128B alignment the dynamic shared window does not guarantee (the static
 // dot staging ends at arbitrary offsets), producing misaligned-address
-// faults. List accesses therefore use plain pointer loads/stores.
+// faults. List accesses therefore used plain pointer loads/stores.
+// With the current Triton (device-side tensormaps live in global scratch)
+// TMA works for them: group_gemm validates and its perf suite passes (96/96,
+// 67 -> ~200 TFLOPS on sm_120), so plain accesses are now opt-in only
+// (CT2TT_LIST_PLAIN=1) in case the old faults reappear.
 static bool basePointerFromIntToPtr(UnrealizedConversionCastOp tviewCast) {
   Value base = tviewCast.getOperand(0);
   for (int hops = 0; hops < 8 && base.getDefiningOp(); ++hops) {
@@ -1812,6 +1982,12 @@ buildPlainAddressAndMask(ConversionPatternRewriter &rewriter,
         rewriter, loc, range,
         triton::SplatOp::create(rewriter, loc, rangeTy, scaledCoord.getResult()));
 
+    // The reshapes below only insert unit dims ([n] -> [1, .., n, .., 1]).
+    // They must not allow element reordering: these tensors become addresses
+    // and masks, and a reordered layout desynchronizes elements from their
+    // threads -- latent until Triton can vectorize the access (with argument
+    // divisibility known, MHC's apply_residual issued 16-byte loads at 2-byte
+    // strides: misaligned address).
     // Mask: idx < shape[dim], broadcast to the block shape.
     auto shapeSplat = triton::SplatOp::create(rewriter, loc, rangeTy,
                                               shapeOf(d));
@@ -1822,7 +1998,7 @@ buildPlainAddressAndMask(ConversionPatternRewriter &rewriter,
     midShape[d] = blockShape[d];
     auto maskMid = tt::ReshapeOp::create(
         rewriter, loc, RankedTensorType::get(midShape, rewriter.getI1Type()),
-        mask1D, /*allowReorder=*/true);
+        mask1D, /*allowReorder=*/false);
     auto maskFull = tt::BroadcastOp::create(rewriter, loc, i1BlockTy, maskMid);
     mask = mask ? arith::AndIOp::create(rewriter, loc, mask, maskFull).getResult()
                 : maskFull.getResult();
@@ -1836,7 +2012,7 @@ buildPlainAddressAndMask(ConversionPatternRewriter &rewriter,
     auto offMid = tt::ReshapeOp::create(
         rewriter, loc,
         RankedTensorType::get(midShape, rewriter.getIntegerType(64)), off1D,
-        /*allowReorder=*/true);
+        /*allowReorder=*/false);
     auto offFull = tt::BroadcastOp::create(rewriter, loc, i64BlockTy, offMid);
     linearOffset =
         linearOffset
@@ -1865,9 +2041,14 @@ buildDescriptor(ConversionPatternRewriter &rewriter,
   // One descriptor per distinct tensor view: partition views over the same
   // tensor view share it (the original kernel created it once, too). Check
   // before building anything so cache hits leave no dead code behind.
+  // The cache is keyed by tensor view only: reuse an entry only when its
+  // block shape matches (a view loaded both transposed and not needs two).
   auto cached = descCache.find(tviewCast);
-  if (cached != descCache.end())
-    return cached->second;
+  if (cached != descCache.end()) {
+    auto cachedTy = cast<triton::TensorDescType>(cached->second.getType());
+    if (cachedTy.getBlockType().getShape() == blockShape)
+      return cached->second;
+  }
   // Everything the descriptor needs is created at the tensor-view marker's
   // position so the descriptor is not re-created inside loops (the marker is
   // outside any loop by construction and its operands dominate it).
@@ -1946,7 +2127,7 @@ buildDescriptor(ConversionPatternRewriter &rewriter,
       rewriter, loc, ptr, shape, strides,
       llvm::SmallVector<int32_t>(blockShape.begin(), blockShape.end()),
       /*isSignedInteger=*/false, triton::PaddingOption::PAD_ZERO);
-  descCache.try_emplace(tviewCast, desc.getResult());
+  descCache[tviewCast] = desc.getResult();
   return desc.getResult();
 }
 
@@ -2007,7 +2188,32 @@ static bool isIdentityDimMap(::llvm::ArrayRef<int32_t> dimMap) {
   return true;
 }
 
+// Tile shape in memory order: tile dim i maps to tensor-view dim dimMap[i].
+static SmallVector<int64_t> memoryOrderShape(ArrayRef<int64_t> tileShape,
+                                             ArrayRef<int32_t> dimMap) {
+  SmallVector<int64_t> mem(tileShape.begin(), tileShape.end());
+  if (dimMap.size() == tileShape.size())
+    for (auto [i, m] : llvm::enumerate(dimMap))
+      mem[m] = tileShape[i];
+  return mem;
+}
+
 static constexpr int64_t kMinTmaTileBytes = 16;
+
+// Below this size a TMA access costs more than it saves: each one goes
+// through an mbarrier expect/wait, which dominates latency-bound loops over
+// tiny tiles (recurrent gated delta rule loads 256 B q/k and 16 B v tiles per
+// time step: 3.85 ms with TMA vs 1.38 ms plain at T=2048; cuTile 1.67 ms).
+// Matmul/attention operand tiles are >= 4 KiB and keep TMA. Applies in every
+// load mode; CT2TT_MIN_TMA_BYTES overrides (0 disables).
+static int64_t minUsefulTmaTileBytes() {
+  static const int64_t bytes = [] {
+    if (const char *env = getenv("CT2TT_MIN_TMA_BYTES"))
+      return (int64_t)std::strtoll(env, nullptr, 10);
+    return (int64_t)1024;
+  }();
+  return bytes;
+}
 static bool tmaFits(cuda_tile::TileType tileTy, int64_t maxTmaTileBytes) {
   int64_t bytes = tileByteSize(tileTy);
   return bytes >= kMinTmaTileBytes && bytes <= maxTmaTileBytes;
@@ -2031,18 +2237,36 @@ static bool tmaLayoutValid(UnrealizedConversionCastOp tviewCast,
   ArrayRef<int64_t> shape = tensorViewTy.getShape();
   ArrayRef<int64_t> strides = tensorViewTy.getStrides();
   ArrayRef<int64_t> tile = tileTy.getShape();
+  auto dynDivs = tviewCast->getAttrOfType<DenseI64ArrayAttr>(kDynStrideDivAttr);
+  unsigned dynIdx = 0;
   for (unsigned i = 0; i < shape.size(); ++i) {
     if (shape[i] != cuda_tile::TensorViewType::kDynamic &&
         tile[i] > shape[i])
       return false;
-    if (i + 1 < strides.size() &&
-        strides[i] != cuda_tile::TensorViewType::kDynamic &&
-        (strides[i] * elemBytes) % 16 != 0)
-      return false;
+    bool dynStride = i < strides.size() &&
+                     strides[i] == cuda_tile::TensorViewType::kDynamic;
+    if (i + 1 < strides.size()) {
+      if (!dynStride && (strides[i] * elemBytes) % 16 != 0)
+        return false;
+      // A dynamic row pitch must be provably 16-byte aligned (e.g. K=511
+      // f16 rows have a 1022-byte pitch: cuTile then emits no div_by and a
+      // descriptor would read misaligned rows). Without the annotation
+      // (unexpected), keep the previous permissive behavior.
+      if (dynStride && dynDivs && dynIdx < dynDivs.size() &&
+          (dynDivs[dynIdx] * elemBytes) % 16 != 0)
+        return false;
+    }
+    if (dynStride)
+      dynIdx++;
   }
   if (!strides.empty() &&
       strides.back() != cuda_tile::TensorViewType::kDynamic &&
       strides.back() != 1)
+    return false;
+  // The innermost box dimension itself must span at least 16 bytes: a
+  // (64, 1) f32 tile is 256 bytes in total but only 4 bytes wide, which
+  // builds an invalid tensormap (illegal instruction at runtime).
+  if (!tile.empty() && tile.back() * elemBytes < kMinTmaTileBytes)
     return false;
   return true;
 }
@@ -2076,13 +2300,18 @@ struct ConvertLoadViewTko
     if (succeeded(static_cast<LogicalResult>(tvc))) {
       cuda_tile::TileType tileTy;
       if (auto tileShape = pviewTy.getTileShape()) {
-        SmallVector<int64_t> dims(tileShape.asArrayRef());
+        // TMA constraints apply to the tile in *memory* order: with a
+        // transposing dim_map the descriptor block is the permuted shape.
+        SmallVector<int64_t> tileDims(tileShape.asArrayRef().begin(),
+                                      tileShape.asArrayRef().end());
+        SmallVector<int64_t> dims =
+            memoryOrderShape(tileDims, pviewTy.getDimMap());
         tileTy = cuda_tile::TileType::get(
             dims,
             cast<cuda_tile::TensorViewType>(tvc->getResult(0).getType())
                 .getElementType());
       }
-      if (tileTy && (basePointerFromIntToPtr(*tvc) ||
+      if (tileTy && ((basePointerFromIntToPtr(*tvc) && getenv("CT2TT_LIST_PLAIN")) ||
                      !tmaLayoutValid(*tvc, tileTy)))
         usePlain = true;
     }
@@ -2094,12 +2323,18 @@ struct ConvertLoadViewTko
                              cuda_tile::PaddingValue::neg_inf;
     if (negInfPadding)
       usePlain = true;
-    // A non-identity dim_map is a transposed fragment: its innermost tile dim
-    // is not memory-contiguous, which no TMA descriptor can express.
-    if (!isIdentityDimMap(pviewTy.getDimMap()))
+    // A non-identity dim_map is a transposed fragment. It is loaded through
+    // a descriptor in memory order and transposed with tt.trans (the cuTile
+    // spec defines it as exactly that); before, it fell back to plain masked
+    // loads, which Triton cannot vectorize when the bounds are runtime values
+    // (FMHA's K^T: 2-byte loads, no pipelining). CT2TT_TRANSPOSED_PLAIN=1
+    // restores the plain path.
+    if (!isIdentityDimMap(pviewTy.getDimMap()) &&
+        getenv("CT2TT_TRANSPOSED_PLAIN"))
       usePlain = true;
     if (auto tileTy = dyn_cast<cuda_tile::TileType>(op.getTile().getType()))
-      if (autoPlainLoads && !tmaFits(tileTy, maxTmaTileBytes))
+      if ((autoPlainLoads && !tmaFits(tileTy, maxTmaTileBytes)) ||
+          tileByteSize(tileTy) < minUsefulTmaTileBytes())
         usePlain = true;
     if (pviewTy.getPaddingValue() &&
         pviewTy.getPaddingValue().getValue() != cuda_tile::PaddingValue::zero &&
@@ -2149,19 +2384,76 @@ struct ConvertLoadViewTko
       return op.emitOpError("POC: descriptor loads only support zero "
                             "padding; use plain-loads for this view");
 
-    auto desc = buildDescriptor(rewriter, *tviewCast, blockShape, descCache);
+    // Transposing dim_map: block shape and indices in memory order, then
+    // tt.trans back to the tile order (order = dim_map: tile dim i is memory
+    // dim dim_map[i]).
+    ArrayRef<int32_t> dimMap = pviewTy.getDimMap();
+    bool transposed = !isIdentityDimMap(dimMap);
+    SmallVector<int64_t> memBlock = memoryOrderShape(blockShape, dimMap);
+    SmallVector<Value> memIndex(adaptor.getIndex().begin(),
+                                adaptor.getIndex().end());
+    if (transposed)
+      for (auto [i, m] : llvm::enumerate(dimMap))
+        memIndex[m] = adaptor.getIndex()[i];
+
+    auto desc = buildDescriptor(rewriter, *tviewCast, memBlock, descCache);
     if (failed(desc))
       return failure();
 
-    auto offsets =
-        descriptorOffsets(rewriter, op, adaptor.getIndex(), blockShape);
+    auto offsets = descriptorOffsets(rewriter, op, memIndex, memBlock);
     if (failed(offsets))
       return failure();
 
-    auto load = triton::DescriptorLoadOp::create(rewriter, op.getLoc(),
-                                                 newResultType, *desc,
-                                                 *offsets, Attribute());
-    rewriter.replaceOpWithMultiple(op, {{load.getResult()}, {}});
+    Type loadType = transposed ? RankedTensorType::get(memBlock, elemType)
+                               : newResultType;
+    Value loaded = triton::DescriptorLoadOp::create(
+        rewriter, op.getLoc(), loadType, *desc, *offsets, Attribute());
+    if (transposed)
+      loaded = triton::TransOp::create(
+          rewriter, op.getLoc(), newResultType, loaded,
+          rewriter.getDenseI32ArrayAttr(dimMap));
+    rewriter.replaceOpWithMultiple(op, {{loaded}, {}});
+    return success();
+  }
+};
+
+// Atomic reduction of a tile into a partition view (e.g. mamba2 backward's
+// split-chunk gradient accumulation): the tile's addresses and bounds mask
+// come from the plain-access builder (dim_map honored), and every element is
+// reduced with tt.atomic_rmw (same mode, ordering and scope). The old values
+// are not returned by the cuTile op, so the result is dropped.
+struct ConvertAtomicRedViewTko
+    : public OpConversionPattern<cuda_tile::AtomicRedViewTkoOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::AtomicRedViewTkoOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (!op.getResultToken().use_empty())
+      return op.emitOpError("POC: used token results are not supported");
+    auto pviewTy =
+        dyn_cast<cuda_tile::PartitionViewType>(op.getView().getType());
+    if (!pviewTy || !pviewTy.getTileShape())
+      return op.emitOpError("POC: atomic_red_view_tko is only supported on "
+                            "partition views");
+    auto tviewCast = resolveTensorViewCast(adaptor.getView(), op);
+    if (failed(tviewCast))
+      return failure();
+    SmallVector<int64_t> blockShape(pviewTy.getTileShape().asArrayRef().begin(),
+                                    pviewTy.getTileShape().asArrayRef().end());
+    auto valueTy = cast<RankedTensorType>(adaptor.getValue().getType());
+    auto address = buildPlainAddressAndMask(
+        rewriter, *tviewCast, adaptor.getIndex(), blockShape,
+        pviewTy.getDimMap(), valueTy.getElementType());
+    if (failed(address))
+      return failure();
+    triton::AtomicRMWOp::create(
+        rewriter, op.getLoc(), valueTy,
+        convertAtomicRmwModeToTriton(op.getMode()), address->first,
+        adaptor.getValue(), address->second,
+        convertAtomicRmwSemToTriton(op.getMemoryOrderingSemantics()),
+        convertAtomicRmwScopeToTriton(op.getMemoryScope()));
+    rewriter.replaceOpWithMultiple(op, {{}});
     return success();
   }
 };
@@ -2200,12 +2492,13 @@ struct ConvertStoreViewTko
             cast<cuda_tile::TensorViewType>(tvc->getResult(0).getType())
                 .getElementType());
       }
-      if (tileTy && (basePointerFromIntToPtr(*tvc) ||
+      if (tileTy && ((basePointerFromIntToPtr(*tvc) && getenv("CT2TT_LIST_PLAIN")) ||
                      !tmaLayoutValid(*tvc, tileTy)))
         usePlain = true;
     }
     if (auto tileTy = dyn_cast<cuda_tile::TileType>(op.getTile().getType()))
-      if (autoPlainLoads && !tmaFits(tileTy, maxTmaTileBytes))
+      if ((autoPlainLoads && !tmaFits(tileTy, maxTmaTileBytes)) ||
+          tileByteSize(tileTy) < minUsefulTmaTileBytes())
         usePlain = true;
     if (!isIdentityDimMap(pviewTy.getDimMap()))
       usePlain = true;
@@ -2557,6 +2850,70 @@ struct DropBreakTokenOperands : public OpRewritePattern<cuda_tile::BreakOp> {
   }
 };
 
+// Removes token-typed results from an `if` (e.g. a guarded store whose
+// result token is threaded out of the branch): both branches yield a token
+// that only orders later token-ordered ops, which are themselves dropped.
+// Remaining uses of a token result are redirected to a fresh `make_token`
+// placed before the if (dominance-valid, and erased once unused).
+struct DropTokenIfResults : public OpRewritePattern<cuda_tile::IfOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult
+  matchAndRewrite(cuda_tile::IfOp op,
+                  PatternRewriter &rewriter) const override {
+    SmallVector<Type> newTypes;
+    bool hasToken = false;
+    for (Type t : op->getResultTypes()) {
+      if (isa<cuda_tile::TokenType>(t))
+        hasToken = true;
+      else
+        newTypes.push_back(t);
+    }
+    if (!hasToken)
+      return failure();
+
+    rewriter.setInsertionPoint(op);
+    Value placeholder;
+    for (OpResult res : op->getResults()) {
+      if (!isa<cuda_tile::TokenType>(res.getType()) || res.use_empty())
+        continue;
+      if (!placeholder)
+        placeholder =
+            cuda_tile::MakeTokenOp::create(rewriter, op.getLoc(),
+                                           res.getType());
+      rewriter.replaceAllUsesWith(res, placeholder);
+    }
+
+    auto newIf = cuda_tile::IfOp::create(rewriter, op.getLoc(), newTypes,
+                                         op->getOperand(0));
+    for (auto [oldRegion, newRegion] :
+         llvm::zip(op->getRegions(), newIf->getRegions())) {
+      rewriter.inlineRegionBefore(oldRegion, newRegion, newRegion.end());
+      if (newRegion.empty())
+        continue;
+      auto yield =
+          dyn_cast<cuda_tile::YieldOp>(newRegion.front().getTerminator());
+      if (!yield)
+        continue;
+      SmallVector<Value> operands;
+      for (Value v : yield->getOperands())
+        if (!isa<cuda_tile::TokenType>(v.getType()))
+          operands.push_back(v);
+      rewriter.setInsertionPoint(yield);
+      rewriter.replaceOpWithNewOp<cuda_tile::YieldOp>(yield, operands);
+    }
+
+    unsigned next = 0;
+    for (OpResult res : op->getResults()) {
+      if (isa<cuda_tile::TokenType>(res.getType()))
+        continue;
+      rewriter.replaceAllUsesWith(res, newIf->getResult(next++));
+    }
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
 struct DropTokenLoopArgs : public OpRewritePattern<cuda_tile::ForOp> {
   using OpRewritePattern::OpRewritePattern;
 
@@ -2755,7 +3112,8 @@ LogicalResult dropTokenInputs(Operation *scope) {
       .add<DropLoadTokenInput, DropStoreTokenInput, DropLoadViewTokenInput,
            DropStoreViewTokenInput, DropContinueTokenOperands,
            DropTokenLoopArgs, DropTokenLoopIterArgs, DropBreakTokenOperands,
-           DropAtomicRmwTokenInput, EraseMakeToken,
+           DropAtomicRmwTokenInput, DropAtomicRedViewTokenInput,
+           DropTokenIfResults, EraseMakeToken,
            EraseJoinTokens>(context);
   FrozenRewritePatternSet frozen(std::move(tokenPatterns));
   // Token dropping cascades (store input -> loop iter arg -> make_token)
@@ -2803,9 +3161,9 @@ static LogicalResult guardEarlyReturns(triton::FuncOp func) {
       if (ifOp->getNumResults() != 0 || ifOp.getThenRegion().empty())
         return;
       Block &thenBlock = ifOp.getThenRegion().front();
-      // The then-region must be exactly `return`.
-      if (&thenBlock.front() != thenBlock.getTerminator() ||
-          !isa<cuda_tile::ReturnOp>(thenBlock.getTerminator()))
+      // The then-region must end in `return`. Ops before it (e.g. a guarded
+      // zero-fill store before bailing out) stay in the then branch.
+      if (!isa<cuda_tile::ReturnOp>(thenBlock.getTerminator()))
         return;
       // POC: only guards directly in the function body are supported.
       if (ifOp->getParentOp() != func)
@@ -2815,7 +3173,7 @@ static LogicalResult guardEarlyReturns(triton::FuncOp func) {
     for (cuda_tile::IfOp ifOp : guards) {
       Location loc = ifOp.getLoc();
       OpBuilder builder(ifOp.getContext());
-      // 1. Empty the then-region: `return` becomes a plain `yield`.
+      // 1. The then-region's `return` becomes a plain `yield`.
       Block &thenBlock = ifOp.getThenRegion().front();
       thenBlock.getTerminator()->erase();
       builder.setInsertionPointToEnd(&thenBlock);
@@ -2917,7 +3275,15 @@ struct ConvertCudaTileToTriton
 
     // 3. Drop token inputs from loads/stores and erase dead `make_token`s so
     //    the dialect conversion below never sees live token values.
+    //    Tokens are dropped both before and after the guard rewrite: a guard
+    //    whose else branch yields a token (store-then-return guards) only
+    //    becomes result-free -- and thus rewritable -- once its token results
+    //    are gone, and the rewrite itself can expose new dead tokens.
     for (triton::FuncOp func : funcs) {
+      if (failed(dropTokenInputs(func))) {
+        func->emitOpError("POC: failed to drop token inputs");
+        return signalPassFailure();
+      }
       if (failed(guardEarlyReturns(func))) {
         func->emitOpError("POC: failed to lower early-return guards");
         return signalPassFailure();
@@ -2926,6 +3292,7 @@ struct ConvertCudaTileToTriton
         func->emitOpError("POC: failed to drop token inputs");
         return signalPassFailure();
       }
+      annotateStrideDivisibility(func);
     }
 
     for (triton::FuncOp func : funcs)
@@ -2960,6 +3327,7 @@ struct ConvertCudaTileToTriton
         ConvertOffset,
         ConvertLoadPtrTko,
         ConvertAtomicRmwTko,
+        ConvertAtomicRedViewTko,
         ConvertStorePtrTko,
         ConvertAddF,
         ConvertSubF,
