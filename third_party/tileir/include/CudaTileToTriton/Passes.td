@@ -38,7 +38,13 @@ def ConvertCudaTileToTriton : Pass<"convert-cuda-tile-to-triton", "mlir::ModuleO
            /*default=*/"32768",
            "Tile size budget (bytes) for lowering a view access to a TMA "
            "descriptor. Accesses with larger tiles fall back to plain "
-           "loads/stores, which need no shared memory staging.">
+           "loads/stores, which need no shared memory staging.">,
+    Option<"f32DotMode", "f32-dot-mode", "std::string",
+           /*default=*/"\"native\"",
+           "Lowering for f32/tf32 mmaf ops: 'native' (default, emit f32 "
+           "tt.dot), 'bf16x3' (3x bf16 WMMA emulation with ~16-bit mantissa "
+           "precision for GPUs without f32/tf32 matrix cores, e.g. RDNA4), "
+           "or 'bf16' (single bf16 tt.dot).">
     ];
 }
 

@@ -1607,7 +1607,12 @@ struct ConvertLoop : public OpConversionPattern<cuda_tile::LoopOp> {
 //===--- Dot ---===////===--- Dot ---===//
 
 struct ConvertMmaF : public OpConversionPattern<cuda_tile::MmaFOp> {
-  using OpConversionPattern::OpConversionPattern;
+  std::string f32DotMode;
+
+  ConvertMmaF(const TypeConverter &converter, MLIRContext *context,
+              std::string f32DotMode)
+      : OpConversionPattern<cuda_tile::MmaFOp>(converter, context),
+        f32DotMode(std::move(f32DotMode)) {}
 
   LogicalResult
   matchAndRewrite(cuda_tile::MmaFOp op, OpAdaptor adaptor,
@@ -1658,6 +1663,17 @@ struct ConvertMmaF : public OpConversionPattern<cuda_tile::MmaFOp> {
       if (bits > 0 && k * (int64_t)bits < 256)
         return lowerSmallKDot(op, lhs, rhs, adaptor.getAcc(), m, k, n,
                               accTensorTy, rewriter);
+
+      // Emulate f32/tf32 dots via bf16 matrix cores on targets without native
+      // f32/tf32 tensor/matrix instructions (e.g. AMD RDNA4 gfx1201).
+      if ((f32DotMode == "bf16x3" || f32DotMode == "bf16") &&
+          lhsTensorTy.getElementType().isF32() &&
+          rhsTensorTy.getElementType().isF32() &&
+          accTensorTy.getElementType().isF32() && k >= 16) {
+        return lowerF32DotViaBF16(op, lhs, rhs, adaptor.getAcc(), lhsTensorTy,
+                                  rhsTensorTy, accTensorTy,
+                                  f32DotMode == "bf16x3", rewriter);
+      }
     }
 
     rewriter.replaceOpWithNewOp<triton::DotOp>(op, newResultType, lhs, rhs,
@@ -1667,6 +1683,49 @@ struct ConvertMmaF : public OpConversionPattern<cuda_tile::MmaFOp> {
   }
 
 private:
+  static LogicalResult
+  lowerF32DotViaBF16(cuda_tile::MmaFOp op, Value lhs, Value rhs, Value acc,
+                     RankedTensorType lhsTy, RankedTensorType rhsTy,
+                     RankedTensorType accTy, bool useBf16x3,
+                     ConversionPatternRewriter &rewriter) {
+    Location loc = op.getLoc();
+    auto bf16Ty = rewriter.getBF16Type();
+    auto lhsBf16Ty = RankedTensorType::get(lhsTy.getShape(), bf16Ty);
+    auto rhsBf16Ty = RankedTensorType::get(rhsTy.getShape(), bf16Ty);
+    auto ieeeAttr = triton::InputPrecisionAttr::get(
+        rewriter.getContext(), triton::InputPrecision::IEEE);
+
+    Value aHi = arith::TruncFOp::create(rewriter, loc, lhsBf16Ty, lhs);
+    Value bHi = arith::TruncFOp::create(rewriter, loc, rhsBf16Ty, rhs);
+    if (!useBf16x3) {
+      rewriter.replaceOpWithNewOp<triton::DotOp>(op, accTy, aHi, bHi, acc,
+                                                 ieeeAttr);
+      return success();
+    }
+
+    // 3xBF16 emulation (Henry et al. 2019, ~16-bit mantissa):
+    //   a = aHi + aLo, b = bHi + bLo
+    //   acc + aHi*bLo + aLo*bHi + aHi*bHi
+    Value aHiF32 = arith::ExtFOp::create(rewriter, loc, lhsTy, aHi);
+    Value aRes = arith::SubFOp::create(rewriter, loc, lhs, aHiF32);
+    Value aLo = arith::TruncFOp::create(rewriter, loc, lhsBf16Ty, aRes);
+
+    Value bHiF32 = arith::ExtFOp::create(rewriter, loc, rhsTy, bHi);
+    Value bRes = arith::SubFOp::create(rewriter, loc, rhs, bHiF32);
+    Value bLo = arith::TruncFOp::create(rewriter, loc, rhsBf16Ty, bRes);
+
+    Value zero = arith::ConstantOp::create(
+        rewriter, loc,
+        DenseElementsAttr::get(accTy, rewriter.getF32FloatAttr(0.0f)));
+    Value d0 =
+        triton::DotOp::create(rewriter, loc, accTy, aHi, bLo, zero, ieeeAttr);
+    Value d1 =
+        triton::DotOp::create(rewriter, loc, accTy, aLo, bHi, d0, ieeeAttr);
+    Value acc1 = arith::AddFOp::create(rewriter, loc, acc, d1);
+    rewriter.replaceOpWithNewOp<triton::DotOp>(op, accTy, aHi, bHi, acc1,
+                                               ieeeAttr);
+    return success();
+  }
   static LogicalResult lowerSmallKDot(cuda_tile::MmaFOp op, Value lhs,
                                       Value rhs, Value acc, int64_t m,
                                       int64_t k, int64_t n,
@@ -3374,12 +3433,12 @@ struct ConvertCudaTileToTriton
         ConvertLoop,
         ConvertContinue,
         ConvertYield,
-        ConvertMmaF,
         ConvertMakeTensorView,
         ConvertMakePartitionView,
         ConvertGetIndexSpaceShape
         /* clang-format on */
         >(typeConverter, context);
+    patterns.add<ConvertMmaF>(typeConverter, context, f32DotMode.getValue());
     patterns.add<ConvertLoadViewTko, ConvertStoreViewTko>(
         typeConverter, context, descCache, plainLoads, autoPlainLoads,
         maxTmaTileBytes);
